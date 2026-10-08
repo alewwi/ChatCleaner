@@ -140,8 +140,10 @@ function renderReport(stats, title) {
 
 // ---------- Бэкап ----------
 
-function downloadJsonl(name, data) {
-    const blob = new Blob([data.map(line => JSON.stringify(line)).join('\n')], { type: 'application/jsonl' });
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function downloadJsonl(name, lines) {
+    const blob = new Blob([lines.join('\n')], { type: 'application/jsonl' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
@@ -159,27 +161,62 @@ function today() {
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-/** Имена чатов персонажа без .jsonl. Без этого списка бэкап мог бы перезаписать прошлый. */
+function postJson(ctx, url, body) {
+    return fetch(url, { method: 'POST', headers: ctx.getRequestHeaders(), body: typeof body === 'string' ? body : JSON.stringify(body) });
+}
+
+/** Чат с диска без строки-заголовка, или null, если прочитать не удалось. */
+async function readChatFromDisk(ctx, chatId, character) {
+    const response = character
+        ? await postJson(ctx, '/api/chats/get', { ch_name: character.name, file_name: chatId, avatar_url: character.avatar })
+        : await postJson(ctx, '/api/chats/group/get', { id: chatId });
+    if (!response.ok) return null;
+    const data = await response.json();
+    return Array.isArray(data) ? data.slice(1) : null;
+}
+
+/** Имена чатов персонажа без .jsonl, или null, если список получить не удалось. */
 async function characterChatNames(ctx, character) {
-    const response = await fetch('/api/characters/chats', {
-        method: 'POST',
-        headers: ctx.getRequestHeaders(),
-        body: JSON.stringify({ avatar_url: character.avatar }),
-    });
-    if (!response.ok) throw new Error(`не удалось получить список чатов (${response.status})`);
-    const list = await response.json();
-    if (!list || typeof list !== 'object' || list.error) throw new Error('не удалось получить список чатов');
-    return Object.values(list)
-        .map(chat => String(chat?.file_name ?? ''))
-        .filter(Boolean)
-        .map(fileName => fileName.replace(/\.jsonl$/i, ''));
+    try {
+        const response = await postJson(ctx, '/api/characters/chats', { avatar_url: character.avatar });
+        if (!response.ok) return null;
+        const list = await response.json();
+        if (!list || typeof list !== 'object' || list.error) return null;
+        return Object.values(list)
+            .map(chat => String(chat?.file_name ?? ''))
+            .filter(Boolean)
+            .map(fileName => fileName.replace(/\.jsonl$/i, ''));
+    } catch {
+        return null;
+    }
+}
+
+/** Имя бэкапа, которое не перезапишет существующий чат. */
+async function freeBackupName(ctx, character, base) {
+    const names = await characterChatNames(ctx, character);
+    if (names) return freeName(base, names);
+    // Список не пришёл: проверяем имена по одному. Несуществующий чат сервер отдаёт пустым.
+    for (let n = 0; n < 100; n++) {
+        const candidate = n ? `${base} (${n})` : base;
+        const existing = await readChatFromDisk(ctx, candidate, character);
+        if (existing === null) throw new Error('не удалось проверить, свободно ли имя бэкапа');
+        if (!existing.length) return candidate;
+    }
+    throw new Error('не нашлось свободного имени для бэкапа');
 }
 
 /**
- * Копирует файл чата с диска. Перед этим сверяет файл с открытым чатом:
- * SillyTavern не сообщает об ошибках сохранения, и без сверки бэкап мог бы оказаться устаревшим.
- * @returns {Promise<{where: string, downloaded: boolean}>}
+ * Снимок открытого чата в формате файла .jsonl: строка-заголовок и по строке на сообщение.
+ * Берётся из памяти, а не с диска: SillyTavern пропускает сохранение, если в этот момент
+ * уже идёт другое, и файл на диске может отставать от открытого чата.
  */
+function takeSnapshot() {
+    const ctx = SillyTavern.getContext();
+    const header = { chat_metadata: { ...(ctx.chatMetadata ?? {}) }, user_name: 'unused', character_name: 'unused' };
+    return [header, ...ctx.chat].map(item => JSON.stringify(item));
+}
+
+/** @returns {Promise<{where: string, downloaded: boolean}>} */
 async function makeBackup(ctx) {
     const settings = getSettings();
     const chatId = ctx.getCurrentChatId();
@@ -187,36 +224,43 @@ async function makeBackup(ctx) {
     const character = isGroup ? null : ctx.characters[ctx.characterId];
     if (!isGroup && !character) throw new Error('не найден персонаж открытого чата');
 
-    const response = await fetch(isGroup ? '/api/chats/group/get' : '/api/chats/get', {
-        method: 'POST',
-        headers: ctx.getRequestHeaders(),
-        body: JSON.stringify(isGroup
-            ? { id: chatId }
-            : { ch_name: character.name, file_name: chatId, avatar_url: character.avatar }),
-    });
-    if (!response.ok) throw new Error(`не удалось прочитать чат с диска (${response.status})`);
-    const data = await response.json();
-    if (!Array.isArray(data) || data.length < 2) throw new Error('файл чата на диске пуст или не найден');
-    const onDisk = data.slice(1);
-    if (onDisk.length !== ctx.chat.length || onDisk.some((msg, i) => msg?.mes !== ctx.chat[i]?.mes)) {
-        throw new Error('чат на диске отличается от открытого — похоже, он не сохранился');
-    }
-
+    // Снимок до любых пауз: пока ждём сеть, другие расширения могут менять сообщения.
+    const lines = takeSnapshot();
     const base = `${chatId} - backup ${today()}`;
     if (isGroup || settings.backupTarget === 'download') {
         // Одинаковые имена при скачивании браузер нумерует сам.
-        downloadJsonl(base, data);
+        downloadJsonl(base, lines);
         return { where: `файл «${base}.jsonl»`, downloaded: true };
     }
 
-    const name = freeName(base, await characterChatNames(ctx, character));
-    const saved = await fetch('/api/chats/save', {
-        method: 'POST',
-        headers: ctx.getRequestHeaders(),
-        body: JSON.stringify({ ch_name: character.name, file_name: name, chat: data, avatar_url: character.avatar, force: true }),
-    });
+    const name = await freeBackupName(ctx, character, base);
+    // Тело собираем из готовых строк: повторный разбор 50 МБ JSON только тратил бы время.
+    const body = `{"ch_name":${JSON.stringify(character.name)},"file_name":${JSON.stringify(name)},`
+        + `"avatar_url":${JSON.stringify(character.avatar)},"force":true,"chat":[${lines.join(',')}]}`;
+    const saved = await postJson(ctx, '/api/chats/save', body);
     if (!saved.ok) throw new Error(`не удалось сохранить бэкап (${saved.status})`);
     return { where: `чат «${name}» в списке чатов персонажа`, downloaded: false };
+}
+
+/**
+ * Сохраняет открытый чат и проверяет, что на диске он совпадает с памятью.
+ * SillyTavern ждёт уже идущее сохранение всего секунду, а потом молча выходит, ничего не записав.
+ * Большой чат пишется дольше секунды, поэтому повторяем, пока запись не подтвердится.
+ */
+async function saveAndVerify(ctx, chatId) {
+    const character = ctx.groupId ? null : ctx.characters[ctx.characterId];
+    for (let attempt = 0; attempt < 6; attempt++) {
+        if (ctx.getCurrentChatId() !== chatId) return false;
+        // Отпечаток берём перед сохранением: расширения могут законно поменять сообщение и после очистки.
+        const expected = SillyTavern.getContext().chat.map(fingerprint);
+        await ctx.saveChat();
+        const onDisk = await readChatFromDisk(ctx, chatId, character);
+        if (onDisk && onDisk.length === expected.length && onDisk.every((msg, i) => fingerprint(msg) === expected[i])) {
+            return true;
+        }
+        await sleep(1500);
+    }
+    return false;
 }
 
 // ---------- Запуск ----------
@@ -295,9 +339,6 @@ async function runCleaning() {
         const doBackup = settings.backupMode === 'auto'
             || (settings.backupMode === 'ask' && Boolean(popup.inputResults?.get('chat_cleaner_do_backup')));
 
-        // Сначала сохраняем чат, чтобы бэкап взял с диска всё, что есть в памяти.
-        await ctx.saveChat();
-        assertSameChat();
         if (doBackup) {
             let backup;
             try {
@@ -320,20 +361,16 @@ async function runCleaning() {
 
         const stats = cleanChat(ctx.chat, settings, { apply: true });
         applied = true;
-        const expected = ctx.chat.map(fingerprint);
-        await ctx.saveChat();
-        await ctx.reloadCurrentChat();
-        applied = false;
-
-        // SillyTavern глотает ошибки сохранения, поэтому проверяем, что на диске действительно новая версия.
-        const reloaded = SillyTavern.getContext();
-        const persisted = reloaded.getCurrentChatId() === chatId
-            && reloaded.chat.length === expected.length
-            && reloaded.chat.every((msg, i) => fingerprint(msg) === expected[i]);
+        const persisted = await saveAndVerify(ctx, chatId);
         if (!persisted) {
+            // Очищенный чат остался только в памяти. Возвращаем то, что на диске, чтобы не смешать версии.
+            if (ctx.getCurrentChatId() === chatId) await ctx.reloadCurrentChat();
+            applied = false;
             toastr.error('Очистка не сохранилась: SillyTavern не записал чат на диск. Открыт прежний чат, попробуйте ещё раз.', TITLE, { timeOut: 15000 });
             return;
         }
+        applied = false;
+        await ctx.reloadCurrentChat();
         toastr.success(`Готово: ${mb(stats.bytesBefore)} → ${mb(stats.bytesAfter)}`, TITLE);
     } catch (error) {
         if (error instanceof Abort) {
