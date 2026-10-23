@@ -10,6 +10,9 @@ export const DEFAULT_SETTINGS = Object.freeze({
     backupMode: 'auto',        // auto | ask | off
     backupTarget: 'chat',      // chat | download
     stripHtml: true,
+    collapseSpaces: true,
+    spacesKeepLast: 10,
+    keepNames: false,
     protectedBlocks: '',
     rules: [],
 });
@@ -47,7 +50,13 @@ const RE_BREAK = anyTag('br|hr');
 const RE_BLOCK = anyTag(tagAlt(BLOCK_TAGS));
 const RE_INLINE = anyTag(tagAlt(INLINE_TAGS));
 const RE_FENCE = /```[^\n`]*\n[\s\S]*?```/g;
-const RE_FENCE_SPLIT = /(```[^\n`]*\n[\s\S]*?```)/;
+// Блок кода, как его видит markdown: ``` в начале строки открывает, ``` в начале строки закрывает.
+// Упоминание ```json посреди фразы блоком не считается. Незакрытый блок — код до конца текста:
+// так ничего внутри него не тронется по ошибке.
+const END_OF_TEXT = '(?![\\s\\S])';
+const FENCE_OPEN = '^[ \\t]{0,3}```[^\\n`]*';
+const FENCE_CLOSE = `\\n[ \\t]{0,3}\`\`\`[ \\t]*\\r?(?=\\n|${END_OF_TEXT})`;
+const RE_FENCE_SPLIT = new RegExp(`(${FENCE_OPEN}(?:\\n[\\s\\S]*?(?:${FENCE_CLOSE}|${END_OF_TEXT})|${END_OF_TEXT}))`, 'm');
 // Отступ строки, кроме пунктов списка: их отступ задаёт вложенность.
 // [ \t] в проверке заставляет снять отступ целиком, а не оставить пробел перед маркером списка.
 const RE_INDENT = /^[ \t]+(?![ \t]|[-*+][ \t]|\d+[.)][ \t])/gm;
@@ -63,6 +72,100 @@ const escapeRegex = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 function outsideFences(text, fn) {
     if (!text.includes('```')) return fn(text);
     return text.split(RE_FENCE_SPLIT).map((part, i) => (i % 2 ? part : fn(part))).join('');
+}
+
+// Всё, что выглядит как пробел: обычный пробел, таб, неразрывный, узкие и широкие пробелы Unicode,
+// а также «невидимки», которыми модели подменяют пробелы: пустой символ Брайля ⠀ и пустые знаки хангыля.
+// Брайль и хангыль для JavaScript не пробелы (не входят в \s), поэтому перечислены явно.
+const SPACE_LIKE = '[ \\t\\u00A0\\u1680\\u2000-\\u200A\\u202F\\u205F\\u3000\\u2800\\u3164\\uFFA0]';
+const NOT_SPACE = '[^\\s\\u2800\\u3164\\uFFA0]';
+// Пробелы между словами. Отступ в начале строки сюда не попадает: перед ним нет символа.
+const RE_SPACE_RUN = new RegExp(`(?<=${NOT_SPACE})${SPACE_LIKE}+(?=${NOT_SPACE})`, 'g');
+// Только перед переводом строки: кусок текста может кончаться посреди строки, прямо перед ```.
+const RE_TRAILING_SPACE = new RegExp(`${SPACE_LIKE}+(?=\\r?\\n)`, 'g');
+const RE_HAS_DOUBLE = new RegExp(`${NOT_SPACE}(?:${SPACE_LIKE}{2,}|(?! )${SPACE_LIKE})${NOT_SPACE}`);
+
+// Куски, внутри которых пробелы не трогаются: это код, разметка или данные для других расширений.
+const RE_INLINE_CODE = /`[^`\n]+`/g;
+const RE_COMMENT = /<!--[\s\S]*?-->/g;
+// Любой тег целиком вместе с атрибутами: <div style="a  b">, </time>, <st-row k="…" v="…"/>.
+const RE_ANY_TAG = new RegExp(`<\\/?[\\p{L}_]${NAME_CHAR}*${NAME_END}${ATTRS}>`, 'gu');
+// ::БЛОК_START:: … ::БЛОК_END:: целиком и отдельные метки ::ЧТО-ТО::.
+const RE_COLON_BLOCK = /::\s*([^\s:]+?)_START\s*::[\s\S]*?::\s*\1_END\s*::/giu;
+const RE_COLON_MARK = /::[^\s:][^:\n]{0,80}::/gu;
+// Заглушки для этих кусков на время сжатия. Другие символы, чем у защищённых блоков, чтобы не спутать.
+const CODE_OPEN = String.fromCharCode(0xE002);
+const CODE_CLOSE = String.fromCharCode(0xE003);
+const RE_CODE_PLACEHOLDER = new RegExp(`${CODE_OPEN}(\\d+)${CODE_CLOSE}`, 'g');
+
+/** Выражение для фраз, которые нельзя сжимать, или null. Длинные первыми, чтобы короткая не отрезала часть длинной. */
+function keepPhrasesRegex(phrases) {
+    const list = [...new Set((phrases ?? []).map(String).filter(p => RE_HAS_DOUBLE.test(p)))]
+        .sort((a, b) => b.length - a.length);
+    return list.length ? new RegExp(list.map(escapeRegex).join('|'), 'g') : null;
+}
+
+/** Диапазоны кода, разметки и меток в куске текста: `код`, теги, комментарии, стили, скрипты, {{…}}, […], ::…::. */
+function codeRanges(text, keepRe) {
+    const ranges = [];
+    const addAll = re => { for (const m of text.matchAll(re)) ranges.push([m.index, m.index + m[0].length]); };
+    addAll(RE_INLINE_CODE);
+    if (text.includes('<')) {
+        addAll(RE_COMMENT);
+        addAll(RE_CODE_ELEMENT);
+        addAll(RE_ANY_TAG);
+    }
+    if (text.includes('{{')) for (const [start, end] of macroPairs(text)) ranges.push([start, end]);
+    if (text.includes('[')) for (const [start, end] of bracketPairs(text)) ranges.push([start, end]);
+    if (text.includes('::')) {
+        addAll(RE_COLON_BLOCK);
+        addAll(RE_COLON_MARK);
+    }
+    if (keepRe) addAll(keepRe);
+    return mergeRanges(ranges);
+}
+
+/**
+ * Объединяет пересекающиеся диапазоны. Для защиты от сжатия это надёжнее, чем брать только внешние:
+ * `[` до скрипта и `]` внутри него иначе оставили бы конец скрипта без защиты.
+ */
+function mergeRanges(ranges) {
+    ranges.sort((a, b) => a[0] - b[0]);
+    const result = [];
+    for (const [start, end] of ranges) {
+        const last = result[result.length - 1];
+        if (last && start < last[1]) last[1] = Math.max(last[1], end);
+        else result.push([start, end]);
+    }
+    return result;
+}
+
+/**
+ * Превращает двойные и «странные» пробелы между словами в один обычный и убирает пробелы в конце строк.
+ * Не трогает: ```код``` и `код`, теги с атрибутами, комментарии, стили и скрипты, {{макросы}},
+ * [метки], ::блоки::, отступы в начале строк. keep — фразы, где двойной пробел настоящий.
+ */
+export function collapseSpaces(text, stats = null, keep = null) {
+    let count = 0;
+    const keepRe = keep instanceof RegExp ? keep : keepPhrasesRegex(keep);
+    const result = outsideFences(text, part => {
+        const codes = [];
+        const ranges = codeRanges(part, keepRe);
+        const masked = ranges.length
+            ? replaceRanges(part, ranges, found => `${CODE_OPEN}${codes.push(found) - 1}${CODE_CLOSE}`)
+            : part;
+        const collapsed = masked
+            .replace(RE_SPACE_RUN, run => {
+                if (run === ' ') return run;
+                count++;
+                return ' ';
+            })
+            .replace(RE_TRAILING_SPACE, () => { count++; return ''; });
+        return codes.length ? collapsed.replace(RE_CODE_PLACEHOLDER, (_, i) => codes[Number(i)]) : collapsed;
+    });
+    if (!count) return text;
+    if (stats) stats.spaces = (stats.spaces || 0) + count;
+    return result;
 }
 
 /** Убирает переносы и пробелы, оставшиеся после вырезания. */
@@ -353,20 +456,22 @@ export function compileSettings(settings) {
         }
         rules.push({ ...marker, mode: rule.mode === 'code' ? 'code' : 'whole' });
     }
-    const keepLast = Math.max(0, Math.floor(Number(s.keepLast) || 0));
+    const count = value => Math.max(0, Math.floor(Number(value) || 0));
     return {
-        keepLast,
+        keepLast: count(s.keepLast),
+        spacesKeepLast: count(s.spacesKeepLast),
         cleanSwipes: Boolean(s.cleanSwipes),
         stripHtml: Boolean(s.stripHtml),
+        collapseSpaces: Boolean(s.collapseSpaces),
+        keepPhrases: keepPhrasesRegex(s.keepPhrases),
         protected: protectedMarkers,
         rules,
         conflicts,
-        hasTextWork: rules.length > 0 || Boolean(s.stripHtml),
     };
 }
 
 export function newStats() {
-    return { htmlTags: 0, blocks: {}, protectedSkipped: 0 };
+    return { htmlTags: 0, spaces: 0, blocks: {}, protectedSkipped: 0 };
 }
 
 /** Чистит одну строку по правилам. Защищённые блоки не трогаются ни при каком правиле. */
@@ -380,7 +485,10 @@ export function cleanText(text, cfg, stats) {
             s = replaceRanges(s, ranges, slice => `${PH_OPEN}${vault.push(slice) - 1}${PH_CLOSE}`);
         }
     }
+    // Вырезание блоков и тегов оставляет пустые строки, их потом подчищает tidy.
+    // Одно сжатие пробелов строк не трогает, и tidy ему не нужен.
     let changed = false;
+    let structural = false;
     for (const rule of cfg.rules) {
         const whole = rule.mode === 'whole';
         let ranges = findRanges(s, rule, { withOrphans: whole });
@@ -394,17 +502,25 @@ export function cleanText(text, cfg, stats) {
         });
         if (!hits) continue;
         stats.blocks[rule.label] = (stats.blocks[rule.label] || 0) + hits;
-        changed = true;
+        changed = structural = true;
     }
     if (cfg.stripHtml) {
         const stripped = stripHtml(s, { fences: false }, stats);
         if (stripped !== s) {
             s = stripped;
+            changed = structural = true;
+        }
+    }
+    // После вырезания блоков и тегов: на их месте часто остаётся пара пробелов.
+    if (cfg.collapseSpaces) {
+        const collapsed = collapseSpaces(s, stats, cfg.keepPhrases);
+        if (collapsed !== s) {
+            s = collapsed;
             changed = true;
         }
     }
     if (!changed) return text;
-    s = tidy(s);
+    if (structural) s = tidy(s);
     if (!vault.length) return s;
     const restored = restoreProtected(s, vault);
     if (restored === null) {
@@ -506,11 +622,27 @@ function utf8Length(str) {
 export function cleanChat(chat, settings, { apply = false } = {}) {
     const cfg = compileSettings(settings);
     const keepFrom = Math.max(0, chat.length - cfg.keepLast);
+    const spacesKeepFrom = Math.max(0, chat.length - cfg.spacesKeepLast);
     const lastIndex = chat.length - 1;
+    // У блоков и у пробелов своя граница нетронутых сообщений, поэтому три набора работ:
+    // и то и другое, только блоки и только пробелы.
+    const blockWork = cfg.rules.length > 0 || cfg.stripHtml;
+    const both = cfg;
+    const blocksOnly = { ...cfg, collapseSpaces: false };
+    const spacesOnly = { ...cfg, rules: [], stripHtml: false };
+    const pickWork = i => {
+        const blocks = blockWork && i < keepFrom;
+        const spaces = cfg.collapseSpaces && i < spacesKeepFrom;
+        if (blocks && spaces) return both;
+        if (blocks) return blocksOnly;
+        if (spaces) return spacesOnly;
+        return null;
+    };
     const stats = {
         ...newStats(),
         messages: chat.length,
         keepFrom,
+        spacesKeepFrom,
         touched: 0,
         swipes: 0,
         swipeFixes: 0,
@@ -523,7 +655,8 @@ export function cleanChat(chat, settings, { apply = false } = {}) {
         const msg = chat[i];
         let next = msg;
         if (cfg.cleanSwipes && i < lastIndex) next = pruneSwipes(next, stats);
-        if (cfg.hasTextWork && i < keepFrom) next = cleanMessageText(next, cfg, stats);
+        const work = pickWork(i);
+        if (work) next = cleanMessageText(next, work, stats);
         const before = utf8Length(JSON.stringify(msg));
         stats.bytesBefore += before;
         stats.bytesAfter += next === msg ? before : utf8Length(JSON.stringify(next));

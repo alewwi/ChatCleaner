@@ -63,18 +63,24 @@ function renderRules() {
     });
 }
 
-function bindSettings() {
-    const settings = getSettings();
-    $('#chat_cleaner_keep_last').val(settings.keepLast)
+/** Поле «не трогать последних сообщений», привязанное к settings[key]. */
+function bindCount(selector, settings, key) {
+    $(selector).val(settings[key])
         .on('input', e => {
             // Пустое поле — это «ещё печатаю», а не ноль: иначе очистка задела бы свежие сообщения.
             const value = String(e.target.value).trim();
             const number = Math.floor(Number(value));
             if (value === '' || !Number.isFinite(number) || number < 0) return;
-            settings.keepLast = number;
+            settings[key] = number;
             save();
         })
-        .on('change blur', e => { e.target.value = settings.keepLast; });
+        .on('change blur', e => { e.target.value = settings[key]; });
+}
+
+function bindSettings() {
+    const settings = getSettings();
+    bindCount('#chat_cleaner_keep_last', settings, 'keepLast');
+    bindCount('#chat_cleaner_spaces_keep_last', settings, 'spacesKeepLast');
     $('#chat_cleaner_swipes').prop('checked', settings.cleanSwipes).on('change', e => {
         settings.cleanSwipes = e.target.checked;
         save();
@@ -89,6 +95,14 @@ function bindSettings() {
     });
     $('#chat_cleaner_strip_html').prop('checked', settings.stripHtml).on('change', e => {
         settings.stripHtml = e.target.checked;
+        save();
+    });
+    $('#chat_cleaner_collapse_spaces').prop('checked', settings.collapseSpaces).on('change', e => {
+        settings.collapseSpaces = e.target.checked;
+        save();
+    });
+    $('#chat_cleaner_keep_names').prop('checked', settings.keepNames).on('change', e => {
+        settings.keepNames = e.target.checked;
         save();
     });
     $('#chat_cleaner_protected').val(settings.protectedBlocks).on('input', e => {
@@ -112,12 +126,14 @@ function renderReport(stats, title) {
     const rows = [];
     const row = (label, value) => rows.push(`<tr><td>${label}</td><td>${value}</td></tr>`);
     row('Сообщений в чате', stats.messages);
-    row('Нетронутые последние', stats.messages - stats.keepFrom);
+    row('Нетронутые последние (блоки)', stats.messages - stats.keepFrom);
+    row('Нетронутые последние (пробелы)', stats.messages - stats.spacesKeepFrom);
     row('Сообщений изменится', stats.touched);
     row('Свайпов удалится', stats.swipes);
     if (stats.swipeFixes) row('Сбитых указателей свайпа починится', stats.swipeFixes);
     for (const [label, count] of Object.entries(stats.blocks)) row(`Блоков ${escapeHtml(label)}`, count);
     row('HTML-тегов снимется', stats.htmlTags);
+    row('Лишних пробелов уберётся', stats.spaces);
     row('Размер', `${mb(stats.bytesBefore)} → ${mb(stats.bytesAfter)}`);
 
     const warnings = [];
@@ -285,9 +301,19 @@ async function analyze() {
     if (busy) return;
     const ctx = SillyTavern.getContext();
     if (!checkReady(ctx)) return;
-    const stats = cleanChat(ctx.chat, getSettings(), { apply: false });
+    const stats = cleanChat(ctx.chat, withNames(getSettings(), ctx), { apply: false });
     const title = stats.touched ? 'Что будет удалено' : 'Чистить нечего';
     await ctx.callGenericPopup(renderReport(stats, title), ctx.POPUP_TYPE.TEXT, '', { wide: false });
+}
+
+/**
+ * Настройки плюс имена персонажей и персоны, если включено «Не трогать двойные пробелы в именах».
+ * В имени бывает настоящий двойной пробел, а некоторые расширения ищут персонажа по точному имени.
+ */
+function withNames(settings, ctx) {
+    if (!settings.keepNames) return settings;
+    const names = [ctx.name1, ctx.name2, ...(ctx.characters ?? []).map(character => character?.name)];
+    return { ...settings, keepPhrases: names.filter(name => typeof name === 'string') };
 }
 
 /** Отмена очистки с сообщением пользователю. */
@@ -315,7 +341,7 @@ async function runCleaning() {
     busy = true;
     let applied = false;
     try {
-        const preview = cleanChat(ctx.chat, settings, { apply: false });
+        const preview = cleanChat(ctx.chat, withNames(settings, ctx), { apply: false });
         if (!preview.touched) {
             toastr.info('В этом чате чистить нечего.', TITLE);
             return;
@@ -359,7 +385,7 @@ async function runCleaning() {
             assertSameChat();
         }
 
-        const stats = cleanChat(ctx.chat, settings, { apply: true });
+        const stats = cleanChat(ctx.chat, withNames(settings, ctx), { apply: true });
         applied = true;
         const persisted = await saveAndVerify(ctx, chatId);
         if (!persisted) {

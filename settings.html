@@ -16,7 +16,7 @@
 
             <label for="chat_cleaner_keep_last">Не трогать последних сообщений</label>
             <input id="chat_cleaner_keep_last" class="text_pole" type="number" min="0" step="1">
-            <small class="chat-cleaner-hint">В этих сообщениях блоки и HTML остаются как есть.</small>
+            <small class="chat-cleaner-hint">В этих сообщениях блоки и HTML остаются как есть. 0 — чистить все сообщения, включая последнее.</small>
 
             <label class="checkbox_label" for="chat_cleaner_swipes">
                 <input id="chat_cleaner_swipes" type="checkbox">
@@ -67,6 +67,27 @@
                 Стили, скрипты и встроенные HTML-страницы удаляются целиком.
                 Нестандартные теги не трогаются.
             </small>
+
+            <label class="checkbox_label" for="chat_cleaner_collapse_spaces">
+                <input id="chat_cleaner_collapse_spaces" type="checkbox">
+                <span>Убирать двойные пробелы</span>
+            </label>
+            <small class="chat-cleaner-hint">
+                Двойные пробелы между словами и «невидимые» пробелы (пустой символ Брайля, неразрывные, широкие)
+                становятся одним обычным пробелом. Пробелы в конце строк удаляются.
+                Не трогаются: отступы в начале строк, код, теги с атрибутами, комментарии,
+                макросы, метки в квадратных скобках и блоки с двоеточиями.
+            </small>
+
+            <label for="chat_cleaner_spaces_keep_last">Пробелы: не трогать последних сообщений</label>
+            <input id="chat_cleaner_spaces_keep_last" class="text_pole" type="number" min="0" step="1">
+            <small class="chat-cleaner-hint">Отдельно от блоков: например, блоки чистить везде, кроме 10 последних, а пробелы — во всех. 0 — чистить все сообщения, включая последнее.</small>
+
+            <label class="checkbox_label" for="chat_cleaner_keep_names">
+                <input id="chat_cleaner_keep_names" type="checkbox">
+                <span>Не трогать двойные пробелы в именах персонажей</span>
+            </label>
+            <small class="chat-cleaner-hint">Включите, если какое-то расширение ищет персонажа по имени с двойным пробелом.</small>
 
             <label for="chat_cleaner_protected">Защищённые блоки</label>
             <input id="chat_cleaner_protected" class="text_pole" type="text" placeholder="[МЕТКА], <тег>, &#123;&#123;макрос&#125;&#125;, ::БЛОК_START::">
