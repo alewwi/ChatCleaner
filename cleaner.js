@@ -50,6 +50,10 @@ const RE_BREAK = anyTag('br|hr');
 const RE_BLOCK = anyTag(tagAlt(BLOCK_TAGS));
 const RE_INLINE = anyTag(tagAlt(INLINE_TAGS));
 const RE_FENCE = /```[^\n`]*\n[\s\S]*?```/g;
+// Ровно один тег, без содержимого: <br>, </div>, <hr/>, <тег attr="…">.
+const RE_LONE_TAG = new RegExp(`^<\\/?[\\p{L}_]${NAME_CHAR}*${NAME_END}${ATTRS}>$`, 'u');
+// Теги, на месте которых должен остаться перевод строки.
+const RE_LINE_BREAK_TAG = new RegExp(`^<\\/?(?:br|hr|${tagAlt(BLOCK_TAGS)})${NAME_END}${ATTRS}>$`, 'iu');
 // Блок кода, как его видит markdown: ``` в начале строки открывает, ``` в начале строки закрывает.
 // Упоминание ```json посреди фразы блоком не считается. Незакрытый блок — код до конца текста:
 // так ничего внутри него не тронется по ошибке.
@@ -251,9 +255,11 @@ export function parseMarkerList(text) {
 /** `<тег>…</тег>` с учётом вложенности, плюс самозакрывающиеся `<тег/>`. */
 function collectTagRanges(text, name, withOrphans, out) {
     const re = new RegExp(`<(\\/?)${escapeRegex(name)}${NAME_END}${ATTRS}>`, 'giu');
+    const inCode = inlineCodeChecker(text);
     const stack = [];
     for (const m of text.matchAll(re)) {
         const start = m.index;
+        if (inCode(start)) continue;
         const end = start + m[0].length;
         if (m[1]) {
             if (stack.length) out.push([stack.pop()[0], end]);
@@ -284,19 +290,32 @@ function bracketPairs(text) {
 }
 
 /**
- * `[ИМЯ]…[/ИМЯ]` — от открывающей метки до ближайшей закрывающей.
+ * Проверка «позиция внутри `кода`». Модели упоминают метки в плане именно так: `[HUD]`, `<snow>`.
+ * Такое упоминание — не начало блока, иначе блок захватил бы весь текст до настоящего конца.
+ */
+function inlineCodeChecker(text) {
+    if (!text.includes('`')) return () => false;
+    const spans = [...text.matchAll(/`[^`\n]+`/g)].map(m => [m.index, m.index + m[0].length]);
+    return pos => spans.some(([a, b]) => a <= pos && pos < b);
+}
+
+/**
+ * `[ИМЯ]…[/ИМЯ]` — от ближайшей открывающей метки до закрывающей.
+ * Ближайшей, а не первой: упоминание `[ИМЯ]` в тексте выше не должно тянуть блок за собой.
  * `[ИМЯ: …]` и `[ИМЯ| …]` — до парной закрывающей скобки.
  * Одиночная `[ИМЯ]` без `[/ИМЯ]` не трогается: чаще всего это упоминание в тексте.
  */
 function collectBracketRanges(text, name, out) {
     const re = new RegExp(`\\[(\\/?)${escapeRegex(name)}(\\]|[:|])`, 'giu');
+    const inCode = inlineCodeChecker(text);
     let openStart = -1;
     let pairs = null;
     for (const m of text.matchAll(re)) {
         const start = m.index;
+        if (inCode(start)) continue;
         if (m[2] === ']') {
             if (!m[1]) {
-                if (openStart < 0) openStart = start;
+                openStart = start;
             } else if (openStart >= 0) {
                 out.push([openStart, start + m[0].length]);
                 openStart = -1;
@@ -350,16 +369,18 @@ function collectMacroRanges(text, name, withOrphans, out) {
 }
 
 /**
- * `::ИМЯ_START::…::ИМЯ_END::` — от начала до ближайшего конца.
+ * `::ИМЯ_START::…::ИМЯ_END::` — от ближайшего начала до конца.
  * Начало без конца не трогается: иначе пришлось бы резать всё до конца сообщения.
  */
 function collectColonRanges(text, name, out) {
     if (!text.includes('::')) return;
     const re = new RegExp(`::\\s*${escapeRegex(name)}_(START|END)\\s*::`, 'giu');
+    const inCode = inlineCodeChecker(text);
     let openStart = -1;
     for (const m of text.matchAll(re)) {
+        if (inCode(m.index)) continue;
         if (m[1].toUpperCase() === 'START') {
-            if (openStart < 0) openStart = m.index;
+            openStart = m.index;
         } else if (openStart >= 0) {
             out.push([openStart, m.index + m[0].length]);
             openStart = -1;
@@ -491,12 +512,22 @@ export function cleanText(text, cfg, stats) {
     let structural = false;
     for (const rule of cfg.rules) {
         const whole = rule.mode === 'whole';
-        let ranges = findRanges(s, rule, { withOrphans: whole });
-        if (whole) ranges = ranges.filter(([a, b]) => !s.slice(a, b).includes(PH_OPEN));
+        // Одиночные теги без пары находим в обоих режимах: у <br> и <hr> пары не бывает вовсе.
+        let ranges = findRanges(s, rule, { withOrphans: true });
+        ranges = ranges.filter(([a, b]) => {
+            const slice = s.slice(a, b);
+            return !slice.includes(PH_OPEN) || (!whole && !RE_LONE_TAG.test(slice));
+        });
         if (!ranges.length) continue;
         let hits = 0;
         s = replaceRanges(s, ranges, slice => {
-            const cleaned = whole ? '' : stripHtml(slice, { fences: true }, stats);
+            let cleaned;
+            if (RE_LONE_TAG.test(slice)) {
+                // Сам тег без содержимого: перенос строки заменяем переводом строки, иначе строки склеятся.
+                cleaned = RE_LINE_BREAK_TAG.test(slice) ? '\n' : '';
+            } else {
+                cleaned = whole ? '' : stripHtml(slice, { fences: true }, stats);
+            }
             if (cleaned !== slice) hits++;
             return cleaned;
         });
@@ -644,6 +675,7 @@ export function cleanChat(chat, settings, { apply = false } = {}) {
         keepFrom,
         spacesKeepFrom,
         touched: 0,
+        changed: [],
         swipes: 0,
         swipeFixes: 0,
         swipeSkipped: 0,
@@ -662,6 +694,7 @@ export function cleanChat(chat, settings, { apply = false } = {}) {
         stats.bytesAfter += next === msg ? before : utf8Length(JSON.stringify(next));
         if (next !== msg) {
             stats.touched++;
+            stats.changed.push(i);
             if (apply) chat[i] = next;
         }
     }

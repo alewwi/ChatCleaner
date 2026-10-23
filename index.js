@@ -131,7 +131,7 @@ function renderReport(stats, title) {
     row('Сообщений изменится', stats.touched);
     row('Свайпов удалится', stats.swipes);
     if (stats.swipeFixes) row('Сбитых указателей свайпа починится', stats.swipeFixes);
-    for (const [label, count] of Object.entries(stats.blocks)) row(`Блоков ${escapeHtml(label)}`, count);
+    for (const [label, count] of Object.entries(stats.blocks)) row(`Блоков ${escapeHtml(label)} изменится`, count);
     row('HTML-тегов снимется', stats.htmlTags);
     row('Лишних пробелов уберётся', stats.spaces);
     row('Размер', `${mb(stats.bytesBefore)} → ${mb(stats.bytesAfter)}`);
@@ -316,6 +316,32 @@ function withNames(settings, ctx) {
     return { ...settings, keepPhrases: names.filter(name => typeof name === 'string') };
 }
 
+/**
+ * Пересчитывает счётчик токенов у изменённых сообщений. SillyTavern хранит число в extra.token_count
+ * и сам пересчитывает его только при генерации и правке, так что после очистки висела бы старая цифра.
+ * Считает так же, как SillyTavern: размышления плюс текст сообщения.
+ */
+async function recountTokens(ctx, indexes) {
+    if (!indexes?.length || typeof ctx.getTokenCountAsync !== 'function') return;
+    const targets = indexes.filter(i => ctx.chat[i]?.extra && ctx.chat[i].extra.token_count !== undefined);
+    if (!targets.length) return;
+    const notice = targets.length > 20 ? toastr.info(`Пересчитываю токены: ${targets.length} сообщ.`, TITLE, { timeOut: 0 }) : null;
+    try {
+        for (const i of targets) {
+            const message = ctx.chat[i];
+            try {
+                message.extra.token_count = await ctx.getTokenCountAsync((message.extra.reasoning || '') + (message.mes || ''), 0);
+            } catch (error) {
+                // Без числа SillyTavern просто не покажет счётчик — это лучше, чем старая цифра.
+                console.warn('[ChatCleaner] token recount failed', i, error);
+                delete message.extra.token_count;
+            }
+        }
+    } finally {
+        if (notice) toastr.clear(notice);
+    }
+}
+
 /** Отмена очистки с сообщением пользователю. */
 class Abort extends Error {}
 
@@ -387,6 +413,8 @@ async function runCleaning() {
 
         const stats = cleanChat(ctx.chat, withNames(settings, ctx), { apply: true });
         applied = true;
+        await recountTokens(ctx, stats.changed);
+        assertSameChat();
         const persisted = await saveAndVerify(ctx, chatId);
         if (!persisted) {
             // Очищенный чат остался только в памяти. Возвращаем то, что на диске, чтобы не смешать версии.
