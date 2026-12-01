@@ -1,4 +1,4 @@
-import { cleanChat, DEFAULT_SETTINGS, freeName } from './cleaner.js';
+import { cleanChat, compileSettings, DEFAULT_SETTINGS, freeName, parseMarker } from './cleaner.js';
 
 const MODULE = 'chatCleaner';
 // Папку берём из адреса модуля: расширение работает под любым именем папки и при установке «для всех».
@@ -34,33 +34,155 @@ const mb = bytes => (bytes < 1048576 ? `${Math.max(1, Math.round(bytes / 1024))}
 
 // ---------- Правила ----------
 
+/** Подсказка под правилом: что именно будет искаться. Пользователь видит, что закрывающую метку вписывать не нужно. */
+function ruleNote(rule, settings) {
+    const marker = parseMarker(rule.marker);
+    if (!marker) return { text: 'Впишите метку блока.', tone: '' };
+    if (compileSettings({ rules: [{ ...rule, enabled: true }], protectedBlocks: settings.protectedBlocks }).conflicts.length) {
+        return { text: 'Этот блок в защищённых, поэтому правило не сработает.', tone: 'cc-tone-warn' };
+    }
+    const n = marker.name;
+    const found = {
+        bracket: `[${n}] … [/${n}] и [${n}: …]`,
+        tag: `<${n}> … </${n}>`,
+        macro: `{{${n} …}} или {{${n}}} … {{/${n}}}`,
+        colon: `::${n}_START:: … ::${n}_END::`,
+        any: `<${n}> … </${n}> и [${n}] … [/${n}]`,
+    }[marker.kind];
+    return { text: `Найдёт ${found}`, tone: '' };
+}
+
 function renderRules() {
     const settings = getSettings();
     const list = $('#chat_cleaner_rules').empty();
     settings.rules.forEach((rule, index) => {
+        const group = `chat_cleaner_mode_${index}`;
         const row = $(`
-            <div class="chat-cleaner-rule">
-                <input type="checkbox" class="chat-cleaner-enabled" title="Правило включено">
-                <input type="text" class="text_pole chat-cleaner-marker" placeholder="<тег>, [МЕТКА], {{макрос}}, ::БЛОК_START::">
-                <select class="text_pole chat-cleaner-mode">
-                    <option value="whole">Весь блок</option>
-                    <option value="code">Только код</option>
-                </select>
-                <div class="menu_button fa-solid fa-trash-can" title="Удалить правило"></div>
+            <div class="cc-rule">
+                <input type="checkbox" class="cc-rule-on" aria-label="Правило включено" title="Правило включено">
+                <input type="text" class="text_pole cc-rule-marker" placeholder="[МЕТКА] или <тег>" aria-label="Метка блока" autocomplete="off">
+                <button type="button" class="menu_button cc-btn cc-btn-quiet cc-btn-icon cc-rule-del" aria-label="Удалить блок" title="Удалить блок">
+                    <i class="fa-solid fa-trash-can" aria-hidden="true"></i>
+                </button>
+                <div class="cc-seg cc-seg-sm" role="radiogroup" aria-label="Что делать с блоком">
+                    <label class="cc-seg-opt cc-tone-danger"><input type="radio" name="${group}" value="whole"><span><i class="fa-solid fa-scissors" aria-hidden="true"></i>Весь блок</span></label>
+                    <label class="cc-seg-opt cc-tone-warn"><input type="radio" name="${group}" value="code"><span><i class="fa-solid fa-code" aria-hidden="true"></i>Только код</span></label>
+                </div>
+                <small class="cc-rule-note"></small>
             </div>`);
-        row.find('.chat-cleaner-enabled').prop('checked', rule.enabled !== false)
-            .on('change', e => { rule.enabled = e.target.checked; save(); });
-        row.find('.chat-cleaner-marker').val(rule.marker ?? '')
-            .on('input', e => { rule.marker = e.target.value; save(); });
-        row.find('.chat-cleaner-mode').val(rule.mode === 'code' ? 'code' : 'whole')
-            .on('change', e => { rule.mode = e.target.value; save(); });
-        row.find('.fa-trash-can').on('click', () => {
+        const noteEl = row.find('.cc-rule-note');
+        const refresh = () => {
+            const { text, tone } = ruleNote(rule, settings);
+            // Предупреждение отличается не только цветом, но и значком.
+            noteEl.empty().attr('class', `cc-rule-note ${tone}`);
+            if (tone) noteEl.append('<i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i>');
+            noteEl.append(document.createTextNode(text));
+            row.toggleClass('is-off', rule.enabled === false);
+        };
+        row.find('.cc-rule-on').prop('checked', rule.enabled !== false)
+            .on('change', e => { rule.enabled = e.target.checked; save(); refresh(); renderSummary(); });
+        row.find('.cc-rule-marker').val(rule.marker ?? '')
+            .on('input', e => { rule.marker = e.target.value; save(); refresh(); renderSummary(); });
+        row.find(`input[value="${rule.mode === 'code' ? 'code' : 'whole'}"]`).prop('checked', true);
+        row.find('input[type="radio"]').on('change', e => { rule.mode = e.target.value; save(); });
+        row.find('.cc-rule-del').on('click', () => {
             settings.rules.splice(index, 1);
             save();
             renderRules();
+            renderSummary();
         });
+        refresh();
         list.append(row);
     });
+}
+
+// ---------- Защищённые блоки ----------
+
+/** Метки из строки настроек: через запятую или с новой строки, как их понимает cleaner.js. */
+const splitMarkers = text => String(text ?? '').split(/[,\n]+/).map(s => s.trim()).filter(Boolean);
+
+function renderProtected() {
+    const settings = getSettings();
+    const box = $('#chat_cleaner_protected_chips').empty();
+    const markers = splitMarkers(settings.protectedBlocks);
+    box.toggleClass('is-empty', !markers.length);
+    if (!markers.length) {
+        box.append('<span class="cc-empty">Пока ничего не защищено.</span>');
+        return;
+    }
+    markers.forEach((marker, index) => {
+        const chip = $(`<span class="cc-pill cc-tone-ok cc-chip"><i class="fa-solid fa-shield-halved" aria-hidden="true"></i><span class="cc-chip-text"></span>
+            <button type="button" class="cc-chip-x" title="Убрать из защищённых"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button></span>`);
+        chip.find('.cc-chip-text').text(marker);
+        chip.find('.cc-chip-x').attr('aria-label', `Убрать ${marker} из защищённых`).on('click', () => {
+            markers.splice(index, 1);
+            settings.protectedBlocks = markers.join(', ');
+            save();
+            renderProtected();
+            renderRules();
+            renderSummary();
+        });
+        box.append(chip);
+    });
+}
+
+function addProtected() {
+    const input = $('#chat_cleaner_protected_input');
+    const added = splitMarkers(input.val());
+    if (!added.length) return;
+    const settings = getSettings();
+    const markers = splitMarkers(settings.protectedBlocks);
+    for (const marker of added) {
+        if (!markers.some(m => m.toLowerCase() === marker.toLowerCase())) markers.push(marker);
+    }
+    settings.protectedBlocks = markers.join(', ');
+    save();
+    input.val('');
+    renderProtected();
+    renderRules();
+    renderSummary();
+}
+
+// ---------- Сводка ----------
+
+/** Пилюли под кнопками: что сейчас включено. Видно, не разворачивая настройки. */
+function renderSummary() {
+    const s = getSettings();
+    const pills = [];
+    const pill = (icon, text, tone = '', title = '') => pills.push(
+        `<span class="cc-pill ${tone}"${title ? ` title="${escapeHtml(title)}"` : ''}><i class="fa-solid ${icon}" aria-hidden="true"></i>${escapeHtml(text)}</span>`);
+
+    const backup = {
+        auto: ['fa-floppy-disk', 'Бэкап перед очисткой', 'cc-tone-ok'],
+        ask: ['fa-floppy-disk', 'Бэкап по запросу', 'cc-tone-warn'],
+        off: ['fa-triangle-exclamation', 'Без бэкапа', 'cc-tone-danger'],
+    }[s.backupMode] ?? ['fa-floppy-disk', 'Бэкап перед очисткой', 'cc-tone-ok'];
+    pill(...backup);
+
+    const what = [];
+    if (s.cleanSwipes) what.push('свайпы');
+    if (s.stripHtml) what.push('HTML');
+    const rules = s.rules.filter(r => r.enabled !== false && parseMarker(r.marker)).length;
+    if (rules) what.push(`${rules} ${plural(rules, 'блок', 'блока', 'блоков')}`);
+    if (s.collapseSpaces) what.push('пробелы');
+    if (what.length) pill('fa-broom', `Чищу: ${what.join(', ')}`);
+    else pill('fa-circle-pause', 'Чистить нечего: всё выключено', 'cc-tone-warn');
+
+    pill('fa-clock-rotate-left', s.keepLast ? `Последние ${s.keepLast} не трогаю` : 'Чищу все, даже последнее');
+
+    const shielded = splitMarkers(s.protectedBlocks);
+    if (shielded.length) {
+        const shown = shielded.slice(0, 3).join(', ') + (shielded.length > 3 ? ` и ещё ${shielded.length - 3}` : '');
+        pill('fa-shield-halved', `Защищено: ${shown}`, 'cc-tone-ok', shielded.join(', '));
+    }
+    $('#chat_cleaner_summary').html(pills.join(''));
+}
+
+function plural(n, one, few, many) {
+    const d = n % 10, h = n % 100;
+    if (d === 1 && h !== 11) return one;
+    if (d >= 2 && d <= 4 && (h < 12 || h > 14)) return few;
+    return many;
 }
 
 /** Поле «не трогать последних сообщений», привязанное к settings[key]. */
@@ -73,6 +195,7 @@ function bindCount(selector, settings, key) {
             if (value === '' || !Number.isFinite(number) || number < 0) return;
             settings[key] = number;
             save();
+            renderSummary();
         })
         .on('change blur', e => { e.target.value = settings[key]; });
 }
@@ -81,76 +204,97 @@ function bindSettings() {
     const settings = getSettings();
     bindCount('#chat_cleaner_keep_last', settings, 'keepLast');
     bindCount('#chat_cleaner_spaces_keep_last', settings, 'spacesKeepLast');
-    $('#chat_cleaner_swipes').prop('checked', settings.cleanSwipes).on('change', e => {
-        settings.cleanSwipes = e.target.checked;
+    const bindCheck = (selector, key) => $(selector).prop('checked', Boolean(settings[key])).on('change', e => {
+        settings[key] = e.target.checked;
         save();
+        renderSummary();
     });
-    $('#chat_cleaner_backup_mode').val(settings.backupMode).on('change', e => {
-        settings.backupMode = e.target.value;
-        save();
-    });
-    $('#chat_cleaner_backup_target').val(settings.backupTarget).on('change', e => {
-        settings.backupTarget = e.target.value;
-        save();
-    });
-    $('#chat_cleaner_strip_html').prop('checked', settings.stripHtml).on('change', e => {
-        settings.stripHtml = e.target.checked;
-        save();
-    });
-    $('#chat_cleaner_collapse_spaces').prop('checked', settings.collapseSpaces).on('change', e => {
-        settings.collapseSpaces = e.target.checked;
-        save();
-    });
-    $('#chat_cleaner_keep_names').prop('checked', settings.keepNames).on('change', e => {
-        settings.keepNames = e.target.checked;
-        save();
-    });
-    $('#chat_cleaner_protected').val(settings.protectedBlocks).on('input', e => {
-        settings.protectedBlocks = e.target.value;
-        save();
-    });
+    bindCheck('#chat_cleaner_swipes', 'cleanSwipes');
+    bindCheck('#chat_cleaner_strip_html', 'stripHtml');
+    bindCheck('#chat_cleaner_collapse_spaces', 'collapseSpaces');
+    bindCheck('#chat_cleaner_keep_names', 'keepNames');
+    const bindRadios = (name, key, fallback) => {
+        const current = $(`input[name="${name}"][value="${settings[key]}"]`);
+        (current.length ? current : $(`input[name="${name}"][value="${fallback}"]`)).prop('checked', true);
+        $(`input[name="${name}"]`).on('change', e => {
+            settings[key] = e.target.value;
+            save();
+            renderSummary();
+        });
+    };
+    bindRadios('chat_cleaner_backup_mode', 'backupMode', 'auto');
+    bindRadios('chat_cleaner_backup_target', 'backupTarget', 'chat');
+    $('#chat_cleaner_protected_add').on('click', addProtected);
+    $('#chat_cleaner_protected_input')
+        .on('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addProtected(); } })
+        // Ушли из поля, не нажав Enter: вписанное не теряем.
+        .on('change', addProtected);
     $('#chat_cleaner_add_rule').on('click', () => {
         getSettings().rules.push({ marker: '', mode: 'whole', enabled: true });
         save();
         renderRules();
-        $('#chat_cleaner_rules .chat-cleaner-marker').last().trigger('focus');
+        $('#chat_cleaner_rules .cc-rule-marker').last().trigger('focus');
     });
     $('#chat_cleaner_analyze').on('click', () => analyze());
     $('#chat_cleaner_run').on('click', () => runCleaning());
     renderRules();
+    renderProtected();
+    renderSummary();
 }
 
 // ---------- Отчёт ----------
 
-function renderReport(stats, title) {
-    const rows = [];
-    const row = (label, value) => rows.push(`<tr><td>${label}</td><td>${value}</td></tr>`);
-    row('Сообщений в чате', stats.messages);
-    row('Нетронутые последние (блоки)', stats.messages - stats.keepFrom);
-    row('Нетронутые последние (пробелы)', stats.messages - stats.spacesKeepFrom);
-    row('Сообщений изменится', stats.touched);
-    row('Свайпов удалится', stats.swipes);
-    if (stats.swipeFixes) row('Сбитых указателей свайпа починится', stats.swipeFixes);
-    for (const [label, count] of Object.entries(stats.blocks)) row(`Блоков ${escapeHtml(label)} изменится`, count);
-    row('HTML-тегов снимется', stats.htmlTags);
-    row('Лишних пробелов уберётся', stats.spaces);
-    row('Размер', `${mb(stats.bytesBefore)} → ${mb(stats.bytesAfter)}`);
+const num = n => Number(n).toLocaleString('ru-RU');
 
-    const warnings = [];
+/** Заметка в окне: предупреждение, риск или хорошая новость. Текст уже экранирован. */
+const note = (tone, icon, html) => `<p class="cc-note ${tone}"><i class="fa-solid ${icon}" aria-hidden="true"></i><span>${html}</span></p>`;
+
+function renderReport(stats, title, extraHtml = '') {
+    const rows = [];
+    const row = (icon, label, value) => rows.push(
+        `<li><i class="fa-solid ${icon}" aria-hidden="true"></i><span>${label}</span><b>${value}</b></li>`);
+    row('fa-message', 'Изменится сообщений', `${num(stats.touched)} из ${num(stats.messages)}`);
+    if (stats.swipes) row('fa-clone', 'Уйдёт лишних свайпов', num(stats.swipes));
+    if (stats.swipeFixes) row('fa-wrench', 'Починится сбитых свайпов', num(stats.swipeFixes));
+    for (const [label, count] of Object.entries(stats.blocks)) row('fa-cube', `Блоков ${escapeHtml(label)}`, num(count));
+    if (stats.htmlTags) row('fa-code', 'Снимется HTML-тегов', num(stats.htmlTags));
+    if (stats.spaces) row('fa-text-width', 'Уберётся лишних пробелов', num(stats.spaces));
+    const keepBlocks = stats.messages - stats.keepFrom;
+    const keepSpaces = stats.messages - stats.spacesKeepFrom;
+    if (keepBlocks === keepSpaces) {
+        if (keepBlocks) row('fa-clock-rotate-left', 'Последние не трогаются', `${num(keepBlocks)} сообщ.`);
+    } else {
+        row('fa-clock-rotate-left', 'Последние без чистки блоков', `${num(keepBlocks)} сообщ.`);
+        row('fa-clock-rotate-left', 'Последние без чистки пробелов', `${num(keepSpaces)} сообщ.`);
+    }
+
+    const saved = stats.bytesBefore - stats.bytesAfter;
+    const percent = stats.bytesBefore ? Math.round((saved / stats.bytesBefore) * 100) : 0;
+    const size = `
+        <div class="cc-size">
+            <span class="cc-size-before">${mb(stats.bytesBefore)}</span>
+            <i class="fa-solid fa-arrow-right" aria-label="станет"></i>
+            <span class="cc-size-after">${mb(stats.bytesAfter)}</span>
+            ${percent > 0 ? `<span class="cc-pill cc-tone-ok">−${percent}%</span>` : ''}
+        </div>`;
+
+    const notes = [];
     if (stats.swipeSkipped) {
-        warnings.push(`В ${stats.swipeSkipped} сообщ. не нашёлся свайп, совпадающий с текстом. Их свайпы оставлены как есть.`);
+        notes.push(note('cc-tone-warn', 'fa-circle-info', `В ${num(stats.swipeSkipped)} сообщ. на экране текст, которого нет среди свайпов. Их свайпы оставлены как есть.`));
     }
     if (stats.conflicts.length) {
-        warnings.push(`Правила ${stats.conflicts.map(escapeHtml).join(', ')} пропущены: эти блоки в списке защищённых.`);
+        notes.push(note('cc-tone-warn', 'fa-shield-halved', `Правила ${stats.conflicts.map(escapeHtml).join(', ')} не сработают: эти блоки в защищённых.`));
     }
     if (stats.protectedSkipped) {
-        warnings.push(`В ${stats.protectedSkipped} сообщ. очистка задела бы защищённый блок. Эти сообщения оставлены как есть.`);
+        notes.push(note('cc-tone-warn', 'fa-shield-halved', `В ${num(stats.protectedSkipped)} сообщ. очистка задела бы защищённый блок, поэтому они оставлены как есть.`));
     }
     return `
-        <div class="chat-cleaner-report">
+        <div class="cc-report">
             <h3>${title}</h3>
-            <table>${rows.join('')}</table>
-            ${warnings.map(w => `<p class="chat-cleaner-warn">${w}</p>`).join('')}
+            ${stats.touched ? size : '<p class="cc-report-empty">Всё уже чисто: ни свайпов, ни кода, ни лишних пробелов.</p>'}
+            ${stats.touched ? `<ul class="cc-stats">${rows.join('')}</ul>` : ''}
+            ${notes.join('')}
+            ${extraHtml}
         </div>`;
 }
 
@@ -302,7 +446,7 @@ async function analyze() {
     const ctx = SillyTavern.getContext();
     if (!checkReady(ctx)) return;
     const stats = cleanChat(ctx.chat, withNames(getSettings(), ctx), { apply: false });
-    const title = stats.touched ? 'Что будет удалено' : 'Чистить нечего';
+    const title = stats.touched ? 'Вот что уйдёт' : 'Чистить нечего';
     await ctx.callGenericPopup(renderReport(stats, title), ctx.POPUP_TYPE.TEXT, '', { wide: false });
 }
 
@@ -366,6 +510,7 @@ async function runCleaning() {
 
     busy = true;
     let applied = false;
+    let loaderShown = false;
     try {
         const preview = cleanChat(ctx.chat, withNames(settings, ctx), { apply: false });
         if (!preview.touched) {
@@ -373,12 +518,13 @@ async function runCleaning() {
             return;
         }
 
+        const where = ctx.groupId || settings.backupTarget === 'download' ? 'скачается файлом' : 'появится в списке чатов персонажа';
         const backupNote = {
-            auto: '<p>Перед очисткой будет сделан бэкап.</p>',
+            auto: note('cc-tone-ok', 'fa-floppy-disk', `Сначала сделаю копию чата: она ${where}.`),
             ask: '',
-            off: '<p class="chat-cleaner-warn">Бэкапы отключены: удалённое вернуть не получится.</p>',
+            off: note('cc-tone-danger', 'fa-triangle-exclamation', 'Бэкап выключен: удалённое вернуть не получится.'),
         }[settings.backupMode] ?? '';
-        const popup = new ctx.Popup(renderReport(preview, 'Очистить чат?') + backupNote, ctx.POPUP_TYPE.CONFIRM, '', {
+        const popup = new ctx.Popup(renderReport(preview, 'Очистить чат?', backupNote), ctx.POPUP_TYPE.CONFIRM, '', {
             okButton: 'Очистить',
             cancelButton: 'Отмена',
             customInputs: settings.backupMode === 'ask'
@@ -402,7 +548,10 @@ async function runCleaning() {
             if (backup.downloaded) {
                 // Скачивание может заблокировать браузер, а узнать об этом из страницы нельзя.
                 const confirmed = await ctx.callGenericPopup(
-                    `<p>Бэкап скачивается как ${escapeHtml(backup.where)}.</p><p>Убедитесь, что файл сохранился, и только потом продолжайте.</p>`,
+                    `<div class="cc-report"><h3>Бэкап скачивается</h3>`
+                    + note('cc-tone-ok', 'fa-download', `Это ${escapeHtml(backup.where)}.`)
+                    + note('cc-tone-warn', 'fa-circle-info', 'Браузер иногда молча блокирует скачивание. Проверьте, что файл появился, и только потом продолжайте.')
+                    + '</div>',
                     ctx.POPUP_TYPE.CONFIRM, '', { okButton: 'Файл сохранён, очистить', cancelButton: 'Отмена' });
                 if (confirmed !== ctx.POPUP_RESULT.AFFIRMATIVE) throw new Abort('Очистка отменена. Чат не тронут.');
             } else {
@@ -411,6 +560,13 @@ async function runCleaning() {
             assertSameChat();
         }
 
+        // Дальше чат меняется в памяти, а сохранение и пересчёт токенов могут идти долго.
+        // Закрываем интерфейс, чтобы генерация, свайп или правка не вклинились до перезагрузки чата.
+        document.activeElement?.blur?.();
+        if (typeof ctx.showLoader === 'function') {
+            ctx.showLoader();
+            loaderShown = true;
+        }
         const stats = cleanChat(ctx.chat, withNames(settings, ctx), { apply: true });
         applied = true;
         await recountTokens(ctx, stats.changed);
@@ -438,8 +594,76 @@ async function runCleaning() {
             await ctx.reloadCurrentChat().catch(e => console.error('[ChatCleaner] reload failed', e));
         }
     } finally {
+        if (loaderShown) {
+            try {
+                await ctx.hideLoader();
+            } catch (error) {
+                console.error('[ChatCleaner] hide loader failed', error);
+            }
+        }
         busy = false;
     }
+}
+
+// ---------- Подкраска главной кнопки под тему ----------
+
+/**
+ * Главная кнопка подкрашивается акцентным цветом темы настолько сильно, насколько позволяет контраст подписи.
+ * Одной доли на все темы нет: в тёмных темах можно 22%, а в светлой теме с серым текстом и тёмным акцентом
+ * любая подкраска опускает подпись ниже 4.5:1. Цвета считает сам браузер, здесь только выбор доли.
+ */
+const PRIMARY_MIX_STEPS = [22, 18, 14, 10, 6, 0];
+const MIN_TEXT_CONTRAST = 4.6; // норма 4.5 плюс запас на округление
+
+let colorProbe = null;
+let colorCanvas = null;
+
+/** Любой цвет CSS (oklab, color-mix, переменные) → [r, g, b] в sRGB, как его нарисует браузер. */
+function resolveColor(css) {
+    colorProbe ??= Object.assign(document.createElement('div'), { hidden: true });
+    if (!colorProbe.isConnected) document.body.append(colorProbe);
+    colorProbe.style.backgroundColor = '';
+    colorProbe.style.backgroundColor = css;
+    const computed = getComputedStyle(colorProbe).backgroundColor;
+    colorCanvas ??= Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d', { willReadFrequently: true });
+    colorCanvas.clearRect(0, 0, 1, 1);
+    colorCanvas.fillStyle = computed;
+    colorCanvas.fillRect(0, 0, 1, 1);
+    const [r, g, b] = colorCanvas.getImageData(0, 0, 1, 1).data;
+    return [r, g, b];
+}
+
+function contrastRatio(a, b) {
+    const lum = ([r, g, b]) => {
+        const lin = v => { const c = v / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+        return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    };
+    const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+}
+
+function tunePrimaryFill() {
+    const root = document.querySelector('.chat-cleaner-settings');
+    if (!root || !CSS.supports('color', 'rgb(from red r g b / 1)')) return;
+    try {
+        const text = resolveColor('var(--SmartThemeBodyColor)');
+        const pick = PRIMARY_MIX_STEPS.find(step => contrastRatio(text, resolveColor(
+            `color-mix(in oklab, var(--SmartThemeQuoteColor) ${step}%, rgb(from var(--SmartThemeBlurTintColor) r g b / 1))`,
+        )) >= MIN_TEXT_CONTRAST) ?? 0;
+        root.style.setProperty('--cc-primary-mix', `${pick}%`);
+    } catch (error) {
+        console.warn('[ChatCleaner] primary fill tuning failed', error);
+    }
+}
+
+/** Тема меняет переменные цвета на <html>: пересчитываем подкраску после каждой смены. */
+function watchTheme() {
+    let timer = null;
+    const retune = () => { clearTimeout(timer); timer = setTimeout(tunePrimaryFill, 150); };
+    new MutationObserver(retune).observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class'] });
+    // Тема может задать цвета и своим CSS, без смены атрибутов: пересчитываем и при открытии панели.
+    $(document).on('click', '.chat-cleaner-settings .inline-drawer-toggle', retune);
+    tunePrimaryFill();
 }
 
 jQuery(async () => {
@@ -448,6 +672,7 @@ jQuery(async () => {
         const html = await renderExtensionTemplateAsync(FOLDER, 'settings');
         $('#extensions_settings2').append(html);
         bindSettings();
+        watchTheme();
     } catch (error) {
         console.error(`[ChatCleaner] не удалось загрузить панель из ${FOLDER}`, error);
     }

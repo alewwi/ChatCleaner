@@ -18,11 +18,13 @@ export const DEFAULT_SETTINGS = Object.freeze({
 });
 
 // Элементы, которые вырезаются вместе с содержимым: внутри них только код.
-const CODE_ELEMENTS = ['style', 'script', 'html', 'head', 'svg', 'iframe', 'canvas', 'video', 'audio', 'noscript', 'template', 'object'];
+// <html> здесь нет намеренно: модели заворачивают в него весь ответ, и вместе с кодом ушла бы история.
+// Он снимается как <body>, а код внутри (<head>, <style>, <script>) всё равно удаляется.
+const CODE_ELEMENTS = ['style', 'script', 'head', 'svg', 'iframe', 'canvas', 'video', 'audio', 'noscript', 'template', 'object'];
 // Теги без текста.
 const VOID_TAGS = ['img', 'input', 'source', 'track', 'meta', 'link', 'base', 'embed', 'param', 'wbr', 'area', 'col'];
 // Блочные теги: снимаются, на их месте остаётся перевод строки.
-const BLOCK_TAGS = ['body', 'div', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'section', 'header', 'footer', 'article',
+const BLOCK_TAGS = ['html', 'body', 'div', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'section', 'header', 'footer', 'article',
     'aside', 'main', 'nav', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'caption',
     'blockquote', 'pre', 'details', 'summary', 'figure', 'figcaption', 'form', 'fieldset', 'legend', 'dl', 'dt', 'dd',
     'center', 'address', 'menu', 'dialog', 'textarea', 'select', 'option'];
@@ -49,6 +51,9 @@ const RE_VOID = anyTag(tagAlt(VOID_TAGS));
 const RE_BREAK = anyTag('br|hr');
 const RE_BLOCK = anyTag(tagAlt(BLOCK_TAGS));
 const RE_INLINE = anyTag(tagAlt(INLINE_TAGS));
+// Стык `</span><span>`: в HTML-панелях соседние ячейки идут без пробела, и без него
+// после снятия тегов слова слиплись бы: `<span>88</span><span>BPM</span>` → `88BPM`.
+const RE_INLINE_SEAM = new RegExp(`<\\/(?:${tagAlt(INLINE_TAGS)})${NAME_END}\\s*>(?=<(?:${tagAlt(INLINE_TAGS)})${NAME_END})`, 'giu');
 const RE_FENCE = /```[^\n`]*\n[\s\S]*?```/g;
 // Ровно один тег, без содержимого: <br>, </div>, <hr/>, <тег attr="…">.
 const RE_LONE_TAG = new RegExp(`^<\\/?[\\p{L}_]${NAME_CHAR}*${NAME_END}${ATTRS}>$`, 'u');
@@ -177,8 +182,23 @@ function tidy(s) {
     return outsideFences(s, part => part.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n')).trim();
 }
 
-/** Снимает теги с куска текста. Совпадения, внутри которых спрятан защищённый блок, не трогает. */
+/**
+ * Снимает теги с куска текста. Совпадения, внутри которых спрятан защищённый блок, не трогает.
+ * Теги внутри `кода` — это упоминания, а не вёрстка: модель пишет в плане «выведи `<html><script>`».
+ * Без маски такое упоминание считалось началом скрипта, и всё до настоящего </script> вырезалось.
+ */
 function stripSegment(text, counter) {
+    if (!text.includes('`')) return stripTags(text, counter);
+    const codes = [];
+    const masked = text.replace(RE_INLINE_CODE, found => `${CODE_OPEN}${codes.push(found) - 1}${CODE_CLOSE}`);
+    if (!codes.length) return stripTags(text, counter);
+    const s = stripTags(masked, counter);
+    if (s === masked) return text;
+    // Заглушка внутри вырезанного скрипта уходит вместе с ним: это код из скрипта, а не упоминание.
+    return s.replace(RE_CODE_PLACEHOLDER, (_, i) => codes[Number(i)]);
+}
+
+function stripTags(text, counter) {
     const replaceWith = value => match => {
         if (match.includes(PH_OPEN)) return match;
         counter.n++;
@@ -187,7 +207,8 @@ function stripSegment(text, counter) {
     const drop = replaceWith('');
     const newline = replaceWith('\n');
     const s = text.replace(RE_DOCTYPE, drop).replace(RE_CODE_ELEMENT, drop).replace(RE_CODE_LEFTOVER, drop)
-        .replace(RE_VOID, drop).replace(RE_BREAK, newline).replace(RE_BLOCK, newline).replace(RE_INLINE, drop);
+        .replace(RE_VOID, drop).replace(RE_BREAK, newline).replace(RE_BLOCK, newline)
+        .replace(RE_INLINE_SEAM, seam => `${seam} `).replace(RE_INLINE, drop);
     if (s === text) return text;
     // Отступы от вложенной вёрстки markdown принял бы за блок кода, поэтому снимаем их.
     return s.replace(RE_INDENT, '');
@@ -685,6 +706,8 @@ export function cleanChat(chat, settings, { apply = false } = {}) {
     };
     for (let i = 0; i < chat.length; i++) {
         const msg = chat[i];
+        // Битая строка чата (null, число) — не сообщение: оставляем как есть, а не падаем на всём чате.
+        if (!msg || typeof msg !== 'object') continue;
         let next = msg;
         if (cfg.cleanSwipes && i < lastIndex) next = pruneSwipes(next, stats);
         const work = pickWork(i);
