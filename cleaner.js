@@ -242,8 +242,8 @@ export function stripHtml(text, { fences = false } = {}, stats = null) {
 
 /**
  * Разбирает то, что ввёл пользователь: `<тег>`, `[МЕТКА]`, `[МЕТКА С ПРОБЕЛОМ]`, `{{макрос}}`,
- * `::БЛОК_START::` (или `::БЛОК_END::`, `::БЛОК::`) или слово без скобок.
- * @returns {{kind: 'tag'|'bracket'|'macro'|'colon'|'arrow'|'any', name: string, label: string}|null}
+ * `::БЛОК_START::` (или `::БЛОК_END::`, `::БЛОК::`), `⟦ИМЯ⟧`, `⟦…⟧` (любое имя) или слово без скобок.
+ * @returns {{kind: 'tag'|'bracket'|'macro'|'colon'|'arrow'|'white'|'any', name: string, label: string}|null}
  */
 export function parseMarker(raw) {
     const str = String(raw ?? '').trim();
@@ -258,6 +258,14 @@ export function parseMarker(raw) {
         m = str.match(/^<\s*!?\s*-+\s*([^<>]+?)(?:_(?:START|END))?\s*-*\s*>?$/iu);
         const name = m?.[1]?.replace(/-+$/, '').trim();
         return name ? { kind: 'arrow', name, label: `<--- ${name}_START --->` } : null;
+    }
+    // `⟦ Тео ⟧`, `⟦/Тео⟧`, `⟦Тео: …⟧`. Пустые скобки, `⟦…⟧`, `⟦...⟧` и `⟦*⟧` — метка с любым именем.
+    if (str.startsWith('⟦')) {
+        m = str.match(/^⟦\s*\/?\s*([^⟦⟧|:]*?)\s*(?:[⟧|:]|$)/u);
+        const name = (m?.[1] ?? '').trim();
+        return !name || /^(?:…|\.{2,}|\*)$/u.test(name)
+            ? { kind: 'white', name: '', label: '⟦…⟧' }
+            : { kind: 'white', name, label: `⟦${name}⟧` };
     }
     // `::БЛОК_START::`, `::БЛОК_END::`, `::БЛОК::`, а также без двоеточий в начале: `БЛОК_START::`.
     m = str.match(/^(?:::)?\s*(.+?)(?:_START|_END)?\s*(?:::)?$/iu);
@@ -411,6 +419,47 @@ function collectArrowRanges(text, name, out) {
     collectStartEndRanges(text, new RegExp(`<\\s*!?\\s*-+\\s*${escapeRegex(name)}_(START|END)\\s*-+\\s*>`, 'giu'), out);
 }
 
+/**
+ * Метки в двойных скобках, как их пишет расширение Visualizer:
+ * `⟦ИМЯ⟧` и `⟦ИМЯ: подпись⟧` — метка вместе со значением до конца строки (`⟦СЦЕНА⟧ описание…`);
+ * `⟦ИМЯ⟧` на своей строке … `⟦/ИМЯ⟧` — блок целиком, от ближайшей открывающей метки до закрывающей.
+ * Без имени (`⟦…⟧`) подходит любое имя. В отличие от `[МЕТКА]`, одиночная метка находится:
+ * в обычном тексте таких скобок не пишут.
+ */
+function collectWhiteBracketRanges(text, name, out) {
+    if (!text.includes('⟦')) return;
+    const inCode = inlineCodeChecker(text);
+    const want = name.toLowerCase();
+    const lineEnd = pos => {
+        let end = text.indexOf('\n', pos);
+        if (end < 0) end = text.length;
+        return text[end - 1] === '\r' ? end - 1 : end;
+    };
+    const opens = new Map();
+    for (const m of text.matchAll(/⟦([^⟦⟧\n]*)⟧/gu)) {
+        if (inCode(m.index)) continue;
+        const inner = m[1].trim();
+        const close = inner.startsWith('/');
+        const body = close ? inner.slice(1).trim() : inner;
+        const plain = !/[:|]/u.test(body);
+        const key = body.split(/[:|]/u)[0].trim().toLowerCase();
+        if (want && key !== want) continue;
+        const start = m.index;
+        const end = start + m[0].length;
+        if (!plain) {
+            out.push([start, lineEnd(end)]);
+        } else if (!close) {
+            if (!opens.has(key)) opens.set(key, []);
+            opens.get(key).push([start, lineEnd(end)]);
+        } else {
+            const open = opens.get(key)?.pop();
+            out.push([open ? open[0] : start, end]);
+        }
+    }
+    // Открывающие метки без пары — метки со значением до конца строки.
+    for (const stack of opens.values()) out.push(...stack);
+}
+
 /** От ближайшей метки START до следующей END. Незакрытый START не трогается. */
 function collectStartEndRanges(text, re, out) {
     const inCode = inlineCodeChecker(text);
@@ -451,6 +500,9 @@ export function findRanges(text, marker, { withOrphans = false } = {}) {
             break;
         case 'arrow':
             collectArrowRanges(text, marker.name, out);
+            break;
+        case 'white':
+            collectWhiteBracketRanges(text, marker.name, out);
             break;
         default:
             if (marker.kind !== 'bracket') collectTagRanges(text, marker.name, withOrphans, out);
@@ -512,7 +564,8 @@ export function compileSettings(settings) {
         if (rule?.enabled === false) continue;
         const marker = parseMarker(rule?.marker);
         if (!marker) continue;
-        if (protectedMarkers.some(p => sameMarker(p, marker))) {
+        // Защищённая `⟦…⟧` накрывает любое правило с двойными скобками.
+        if (protectedMarkers.some(p => sameMarker(p, marker) || (p.kind === 'white' && !p.name && marker.kind === 'white'))) {
             conflicts.push(marker.label);
             continue;
         }

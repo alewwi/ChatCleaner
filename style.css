@@ -300,6 +300,11 @@
     overflow-wrap: break-word;
 }
 
+/* Метка в подсказке переносится целиком: иначе «<--- БЛОК_START --->» рвётся на «<---» и «БЛОК_START --->». */
+.chat-cleaner-settings .cc-hint code {
+    white-space: nowrap;
+}
+
 .chat-cleaner-settings .cc-field-head {
     margin-top: 8px;
 }

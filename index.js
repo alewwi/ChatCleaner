@@ -34,6 +34,9 @@ const mb = bytes => (bytes < 1048576 ? `${Math.max(1, Math.round(bytes / 1024))}
 
 // ---------- Правила ----------
 
+/** Блоки Visualizer, из которых он по всему чату собирает состояние (имена по умолчанию). */
+const VISUALIZER_STATE = new Set(['ГАРДЕРОБ', 'ОДЕЖДА', 'ВНЕШНОСТЬ']);
+
 /** Подсказка под правилом: что именно будет искаться. Пользователь видит, что закрывающую метку вписывать не нужно. */
 function ruleNote(rule, settings) {
     const marker = parseMarker(rule.marker);
@@ -48,13 +51,20 @@ function ruleNote(rule, settings) {
         macro: `{{${n} …}} или {{${n}}} … {{/${n}}}`,
         colon: `::${n}_START:: … ::${n}_END::`,
         arrow: `<--- ${n}_START ---> … <--- ${n}_END ---> и <!-- ${n}_START --> … <!-- ${n}_END -->, с пробелами и без`,
+        white: n
+            ? `блоки ⟦${n}⟧ … ⟦/${n}⟧, а одиночные ⟦${n}⟧ и ⟦${n}: …⟧ вместе с текстом до конца строки`
+            : 'все метки ⟦…⟧ с любым именем: блоки ⟦имя⟧ … ⟦/имя⟧ целиком, одиночные метки вместе с текстом до конца строки',
         any: `<${n}> … </${n}> и [${n}] … [/${n}]`,
     }[marker.kind];
+    // Visualizer собирает гардероб и внешность НПС по всему чату: без старых блоков он их забудет.
+    if (marker.kind === 'white' && rule.mode !== 'code' && (!n || VISUALIZER_STATE.has(n.toUpperCase()))) {
+        return { text: `Найдёт ${found}. Visualizer собирает гардероб и внешность по старым сообщениям, и после очистки он их забудет.`, tone: 'cc-tone-warn' };
+    }
     return { text: `Найдёт ${found}`, tone: '' };
 }
 
-/** Метки в подсказке под правилом: <тег>, <--- X_START --->, [X], {{X}}, ::X_START::. */
-const NOTE_MARKER = /<[^<>]*>|\[[^\]]*\]|\{\{[^}]*\}\}|::[^:]+::/g;
+/** Метки в подсказке под правилом: <тег>, <--- X_START --->, [X], {{X}}, ::X_START::, ⟦X⟧. */
+const NOTE_MARKER = /<[^<>]*>|\[[^\]]*\]|\{\{[^}]*\}\}|::[^:]+::|⟦[^⟧]*⟧/gu;
 
 function renderRules() {
     const settings = getSettings();
@@ -95,7 +105,7 @@ function renderRules() {
         row.find('.cc-rule-marker').val(rule.marker ?? '')
             .on('input', e => { rule.marker = e.target.value; save(); refresh(); renderSummary(); });
         row.find(`input[value="${rule.mode === 'code' ? 'code' : 'whole'}"]`).prop('checked', true);
-        row.find('input[type="radio"]').on('change', e => { rule.mode = e.target.value; save(); });
+        row.find('input[type="radio"]').on('change', e => { rule.mode = e.target.value; save(); refresh(); });
         row.find('.cc-rule-del').on('click', () => {
             settings.rules.splice(index, 1);
             save();
