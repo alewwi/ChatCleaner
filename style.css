@@ -435,6 +435,12 @@
     overflow-wrap: anywhere;
 }
 
+/* Метка переносится на новую строку целиком и рвётся внутри, только если шире строки. */
+.cc-rule .cc-rule-note .cc-nowrap {
+    display: inline-block;
+    max-width: 100%;
+}
+
 .cc-rule .cc-rule-note i {
     margin-inline-end: 6px;
     color: color-mix(in oklab, var(--cc-warn) 40%, var(--cc-text));

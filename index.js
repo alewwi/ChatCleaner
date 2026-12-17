@@ -47,10 +47,14 @@ function ruleNote(rule, settings) {
         tag: `<${n}> … </${n}>`,
         macro: `{{${n} …}} или {{${n}}} … {{/${n}}}`,
         colon: `::${n}_START:: … ::${n}_END::`,
+        arrow: `<--- ${n}_START ---> … <--- ${n}_END ---> и <!-- ${n}_START --> … <!-- ${n}_END -->, с пробелами и без`,
         any: `<${n}> … </${n}> и [${n}] … [/${n}]`,
     }[marker.kind];
     return { text: `Найдёт ${found}`, tone: '' };
 }
+
+/** Метки в подсказке под правилом: <тег>, <--- X_START --->, [X], {{X}}, ::X_START::. */
+const NOTE_MARKER = /<[^<>]*>|\[[^\]]*\]|\{\{[^}]*\}\}|::[^:]+::/g;
 
 function renderRules() {
     const settings = getSettings();
@@ -76,7 +80,14 @@ function renderRules() {
             // Предупреждение отличается не только цветом, но и значком.
             noteEl.empty().attr('class', `cc-rule-note ${tone}`);
             if (tone) noteEl.append('<i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i>');
-            noteEl.append(document.createTextNode(text));
+            // Каждая метка целиком на одной строке: иначе на телефоне «--->» рвётся на «---» и «>».
+            let last = 0;
+            for (const m of text.matchAll(NOTE_MARKER)) {
+                noteEl.append(document.createTextNode(text.slice(last, m.index)));
+                noteEl.append($('<span class="cc-nowrap"></span>').text(m[0]));
+                last = m.index + m[0].length;
+            }
+            noteEl.append(document.createTextNode(text.slice(last)));
             row.toggleClass('is-off', rule.enabled === false);
         };
         row.find('.cc-rule-on').prop('checked', rule.enabled !== false)
@@ -161,6 +172,7 @@ function renderSummary() {
 
     const what = [];
     if (s.cleanSwipes) what.push('свайпы');
+    if (s.dropSwipeCopies) what.push('копии свайпов');
     if (s.stripHtml) what.push('HTML');
     const rules = s.rules.filter(r => r.enabled !== false && parseMarker(r.marker)).length;
     if (rules) what.push(`${rules} ${plural(rules, 'блок', 'блока', 'блоков')}`);
@@ -210,6 +222,7 @@ function bindSettings() {
         renderSummary();
     });
     bindCheck('#chat_cleaner_swipes', 'cleanSwipes');
+    bindCheck('#chat_cleaner_swipe_copies', 'dropSwipeCopies');
     bindCheck('#chat_cleaner_strip_html', 'stripHtml');
     bindCheck('#chat_cleaner_collapse_spaces', 'collapseSpaces');
     bindCheck('#chat_cleaner_keep_names', 'keepNames');
@@ -256,6 +269,7 @@ function renderReport(stats, title, extraHtml = '') {
     row('fa-message', 'Изменится сообщений', `${num(stats.touched)} из ${num(stats.messages)}`);
     if (stats.swipes) row('fa-clone', 'Уйдёт лишних свайпов', num(stats.swipes));
     if (stats.swipeFixes) row('fa-wrench', 'Починится сбитых свайпов', num(stats.swipeFixes));
+    if (stats.swipeCopies) row('fa-copy', 'Уберётся копий свайпов', `у ${num(stats.swipeCopies)} сообщ.`);
     for (const [label, count] of Object.entries(stats.blocks)) row('fa-cube', `Блоков ${escapeHtml(label)}`, num(count));
     if (stats.htmlTags) row('fa-code', 'Снимется HTML-тегов', num(stats.htmlTags));
     if (stats.spaces) row('fa-text-width', 'Уберётся лишних пробелов', num(stats.spaces));
@@ -455,9 +469,11 @@ async function analyze() {
  * В имени бывает настоящий двойной пробел, а некоторые расширения ищут персонажа по точному имени.
  */
 function withNames(settings, ctx) {
-    if (!settings.keepNames) return settings;
+    // Сколько последних сообщений SillyTavern показывает: им он сам достраивает копии свайпов.
+    const shownLast = Number(ctx.powerUserSettings?.chat_truncation) || 0;
+    if (!settings.keepNames) return { ...settings, shownLast };
     const names = [ctx.name1, ctx.name2, ...(ctx.characters ?? []).map(character => character?.name)];
-    return { ...settings, keepPhrases: names.filter(name => typeof name === 'string') };
+    return { ...settings, shownLast, keepPhrases: names.filter(name => typeof name === 'string') };
 }
 
 /**
@@ -465,21 +481,28 @@ function withNames(settings, ctx) {
  * и сам пересчитывает его только при генерации и правке, так что после очистки висела бы старая цифра.
  * Считает так же, как SillyTavern: размышления плюс текст сообщения.
  */
+const TOKEN_BATCH = 8;
+
 async function recountTokens(ctx, indexes) {
     if (!indexes?.length || typeof ctx.getTokenCountAsync !== 'function') return;
     const targets = indexes.filter(i => ctx.chat[i]?.extra && ctx.chat[i].extra.token_count !== undefined);
     if (!targets.length) return;
     const notice = targets.length > 20 ? toastr.info(`Пересчитываю токены: ${targets.length} сообщ.`, TITLE, { timeOut: 0 }) : null;
+    const recount = async i => {
+        const message = ctx.chat[i];
+        try {
+            message.extra.token_count = await ctx.getTokenCountAsync((message.extra.reasoning || '') + (message.mes || ''), 0);
+        } catch (error) {
+            // Без числа SillyTavern просто не покажет счётчик — это лучше, чем старая цифра.
+            console.warn('[ChatCleaner] token recount failed', i, error);
+            delete message.extra.token_count;
+        }
+    };
     try {
-        for (const i of targets) {
-            const message = ctx.chat[i];
-            try {
-                message.extra.token_count = await ctx.getTokenCountAsync((message.extra.reasoning || '') + (message.mes || ''), 0);
-            } catch (error) {
-                // Без числа SillyTavern просто не покажет счётчик — это лучше, чем старая цифра.
-                console.warn('[ChatCleaner] token recount failed', i, error);
-                delete message.extra.token_count;
-            }
+        // Пачками, а не по одному: пока токенизатор занят одним текстом, следующие уже в очереди.
+        // Размер пачки ограничен, чтобы токенизатор через сервер не получил сотни запросов разом.
+        for (let start = 0; start < targets.length; start += TOKEN_BATCH) {
+            await Promise.all(targets.slice(start, start + TOKEN_BATCH).map(recount));
         }
     } finally {
         if (notice) toastr.clear(notice);
@@ -567,7 +590,8 @@ async function runCleaning() {
             ctx.showLoader();
             loaderShown = true;
         }
-        const stats = cleanChat(ctx.chat, withNames(settings, ctx), { apply: true });
+        // Мегабайты уже посчитаны для окна подтверждения: второй подсчёт только задержал бы очистку.
+        const stats = cleanChat(ctx.chat, withNames(settings, ctx), { apply: true, measure: false });
         applied = true;
         await recountTokens(ctx, stats.changed);
         assertSameChat();
@@ -581,7 +605,7 @@ async function runCleaning() {
         }
         applied = false;
         await ctx.reloadCurrentChat();
-        toastr.success(`Готово: ${mb(stats.bytesBefore)} → ${mb(stats.bytesAfter)}`, TITLE);
+        toastr.success(`Готово: ${mb(preview.bytesBefore)} → ${mb(preview.bytesAfter)}`, TITLE);
     } catch (error) {
         if (error instanceof Abort) {
             toastr.warning(error.message, TITLE, { timeOut: 10000 });

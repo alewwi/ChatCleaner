@@ -7,6 +7,7 @@ export const TEXT_EXTRA_KEYS = ['display_text', 'reproRaw', 'extblocks'];
 export const DEFAULT_SETTINGS = Object.freeze({
     keepLast: 10,
     cleanSwipes: true,
+    dropSwipeCopies: true,
     backupMode: 'auto',        // auto | ask | off
     backupTarget: 'chat',      // chat | download
     stripHtml: true,
@@ -242,7 +243,7 @@ export function stripHtml(text, { fences = false } = {}, stats = null) {
 /**
  * Разбирает то, что ввёл пользователь: `<тег>`, `[МЕТКА]`, `[МЕТКА С ПРОБЕЛОМ]`, `{{макрос}}`,
  * `::БЛОК_START::` (или `::БЛОК_END::`, `::БЛОК::`) или слово без скобок.
- * @returns {{kind: 'tag'|'bracket'|'macro'|'colon'|'any', name: string, label: string}|null}
+ * @returns {{kind: 'tag'|'bracket'|'macro'|'colon'|'arrow'|'any', name: string, label: string}|null}
  */
 export function parseMarker(raw) {
     const str = String(raw ?? '').trim();
@@ -251,6 +252,12 @@ export function parseMarker(raw) {
     if (str.startsWith('{{')) {
         m = str.match(/^\{\{\s*\/?\s*([^\s{}:|]+)/u);
         return m ? { kind: 'macro', name: m[1], label: `{{${m[1]}}}` } : null;
+    }
+    // `<--- БЛОК_START --->`, `<---БЛОК_END--->`, `<!-- БЛОК_START -->`: стрелки из любого числа дефисов, с пробелами и без.
+    if (/^<\s*!?\s*-/.test(str)) {
+        m = str.match(/^<\s*!?\s*-+\s*([^<>]+?)(?:_(?:START|END))?\s*-*\s*>?$/iu);
+        const name = m?.[1]?.replace(/-+$/, '').trim();
+        return name ? { kind: 'arrow', name, label: `<--- ${name}_START --->` } : null;
     }
     // `::БЛОК_START::`, `::БЛОК_END::`, `::БЛОК::`, а также без двоеточий в начале: `БЛОК_START::`.
     m = str.match(/^(?:::)?\s*(.+?)(?:_START|_END)?\s*(?:::)?$/iu);
@@ -395,7 +402,17 @@ function collectMacroRanges(text, name, withOrphans, out) {
  */
 function collectColonRanges(text, name, out) {
     if (!text.includes('::')) return;
-    const re = new RegExp(`::\\s*${escapeRegex(name)}_(START|END)\\s*::`, 'giu');
+    collectStartEndRanges(text, new RegExp(`::\\s*${escapeRegex(name)}_(START|END)\\s*::`, 'giu'), out);
+}
+
+/** `<--- ИМЯ_START --->` … `<--- ИМЯ_END --->`: дефисов сколько угодно, пробелы по желанию, можно `<!-- … -->`. */
+function collectArrowRanges(text, name, out) {
+    if (!text.includes('<')) return;
+    collectStartEndRanges(text, new RegExp(`<\\s*!?\\s*-+\\s*${escapeRegex(name)}_(START|END)\\s*-+\\s*>`, 'giu'), out);
+}
+
+/** От ближайшей метки START до следующей END. Незакрытый START не трогается. */
+function collectStartEndRanges(text, re, out) {
     const inCode = inlineCodeChecker(text);
     let openStart = -1;
     for (const m of text.matchAll(re)) {
@@ -431,6 +448,9 @@ export function findRanges(text, marker, { withOrphans = false } = {}) {
             break;
         case 'colon':
             collectColonRanges(text, marker.name, out);
+            break;
+        case 'arrow':
+            collectArrowRanges(text, marker.name, out);
             break;
         default:
             if (marker.kind !== 'bracket') collectTagRanges(text, marker.name, withOrphans, out);
@@ -503,6 +523,10 @@ export function compileSettings(settings) {
         keepLast: count(s.keepLast),
         spacesKeepLast: count(s.spacesKeepLast),
         cleanSwipes: Boolean(s.cleanSwipes),
+        dropSwipeCopies: Boolean(s.dropSwipeCopies),
+        // Сколько последних сообщений SillyTavern показывает на экране. Показанным он сам заново
+        // достраивает копии свайпов, поэтому убирать их там бесполезно. 0 или пусто — показан весь чат.
+        shownLast: count(s.shownLast) || Infinity,
         stripHtml: Boolean(s.stripHtml),
         collapseSpaces: Boolean(s.collapseSpaces),
         keepPhrases: keepPhrasesRegex(s.keepPhrases),
@@ -583,13 +607,27 @@ export function cleanText(text, cfg, stats) {
     return restored;
 }
 
-function cleanExtra(extra, cfg, stats) {
+/**
+ * cleanText с памятью на одно сообщение. Один и тот же текст лежит в сообщении по нескольку раз:
+ * mes и текущий свайп, display_text в extra и в swipe_info. Это около 40% всего текста длинного чата,
+ * и чистить каждую копию заново — лишняя работа. Результат зависит только от текста и настроек,
+ * а настройки внутри одного сообщения одни.
+ */
+function cleanTextOnce(text, cfg, stats, memo) {
+    if (!memo || typeof text !== 'string' || !text) return cleanText(text, cfg, stats);
+    if (memo.has(text)) return memo.get(text);
+    const cleaned = cleanText(text, cfg, stats);
+    memo.set(text, cleaned);
+    return cleaned;
+}
+
+function cleanExtra(extra, cfg, stats, memo = null) {
     if (!extra || typeof extra !== 'object') return extra;
     let next = extra;
     for (const key of TEXT_EXTRA_KEYS) {
         const value = extra[key];
         if (typeof value !== 'string') continue;
-        const cleaned = cleanText(value, cfg, stats);
+        const cleaned = cleanTextOnce(value, cfg, stats, memo);
         if (cleaned !== value) {
             if (next === extra) next = { ...extra };
             next[key] = cleaned;
@@ -626,32 +664,58 @@ function pruneSwipes(msg, stats) {
     return next;
 }
 
+/**
+ * Убирает копии у старого ответа с одним свайпом. У такого ответа swipes[0] — тот же текст, что mes,
+ * а swipe_info[0] — снимок его extra. Листать свайпы можно только у последнего сообщения, так что
+ * копии никто не читает. Понадобится сообщение снова (показ, правка, стало последним) — SillyTavern
+ * сам соберёт их из текущих данных (ensureSwipes и syncMesToSwipe). swipe_id остаётся: по нему
+ * SillyTavern при правке достраивает свайпы.
+ * HUD узнаёт ход по дате swipe_info[0], а без неё — по send_date. Поэтому копию убираем, только
+ * если эти даты совпадают: иначе ход сменил бы своё имя.
+ */
+function dropSwipeCopies(msg, stats) {
+    if (msg.is_user || !Array.isArray(msg.swipes) || msg.swipes.length !== 1 || msg.swipes[0] !== msg.mes) return msg;
+    if ((msg.swipe_id ?? 0) !== 0) return msg;
+    if (msg.swipe_info !== undefined) {
+        if (!Array.isArray(msg.swipe_info) || msg.swipe_info.length !== 1) return msg;
+        const date = msg.swipe_info[0]?.send_date;
+        if (date !== undefined && date !== null && String(date) !== String(msg.send_date)) return msg;
+    }
+    const { swipes, swipe_info, ...rest } = msg;
+    stats.swipeCopies++;
+    return rest;
+}
+
 function cleanMessageText(msg, cfg, stats) {
     // Блоки и теги считаем только по видимому тексту, иначе копии в extra и swipe_info удвоят цифры.
     const shadow = newStats();
+    // Копия, уже очищенная в этом сообщении, берётся готовой и второй раз в цифры не попадает.
+    const memo = new Map();
     const next = { ...msg };
+    const skippedBefore = stats.protectedSkipped;
     let changed = false;
     const clean = (value, st) => {
-        const cleaned = cleanText(value, cfg, st);
+        const cleaned = cleanTextOnce(value, cfg, st, memo);
         if (cleaned !== value) changed = true;
         return cleaned;
     };
     next.mes = clean(msg.mes, stats);
     if (Array.isArray(msg.swipes)) next.swipes = msg.swipes.map(v => clean(v, shadow));
     if (msg.extra) {
-        next.extra = cleanExtra(msg.extra, cfg, shadow);
+        next.extra = cleanExtra(msg.extra, cfg, shadow, memo);
         if (next.extra !== msg.extra) changed = true;
     }
     if (Array.isArray(msg.swipe_info)) {
         next.swipe_info = msg.swipe_info.map(info => {
             if (!info?.extra) return info;
-            const extra = cleanExtra(info.extra, cfg, shadow);
+            const extra = cleanExtra(info.extra, cfg, shadow, memo);
             if (extra === info.extra) return info;
             changed = true;
             return { ...info, extra };
         });
     }
-    stats.protectedSkipped += shadow.protectedSkipped;
+    // В отчёте это число сообщений, поэтому одно сообщение — не больше единицы, сколько бы копий ни задело.
+    if (stats.protectedSkipped > skippedBefore || shadow.protectedSkipped) stats.protectedSkipped = skippedBefore + 1;
     return changed ? next : msg;
 }
 
@@ -670,12 +734,16 @@ function utf8Length(str) {
 /**
  * Чистит массив сообщений (без строки-заголовка).
  * apply=false — только подсчёт, чат не меняется.
+ * measure=false — без подсчёта мегабайт (bytesBefore/After остаются нулями): на длинном чате
+ * это заметная доля времени, а при самой очистке цифры уже есть из предпросмотра.
  */
-export function cleanChat(chat, settings, { apply = false } = {}) {
+export function cleanChat(chat, settings, { apply = false, measure = true } = {}) {
     const cfg = compileSettings(settings);
     const keepFrom = Math.max(0, chat.length - cfg.keepLast);
     const spacesKeepFrom = Math.max(0, chat.length - cfg.spacesKeepLast);
     const lastIndex = chat.length - 1;
+    // Копии свайпов: не у последних нетронутых и не у тех, что на экране.
+    const copiesKeepFrom = Math.max(0, chat.length - Math.max(cfg.keepLast, cfg.shownLast));
     // У блоков и у пробелов своя граница нетронутых сообщений, поэтому три набора работ:
     // и то и другое, только блоки и только пробелы.
     const blockWork = cfg.rules.length > 0 || cfg.stripHtml;
@@ -700,6 +768,7 @@ export function cleanChat(chat, settings, { apply = false } = {}) {
         swipes: 0,
         swipeFixes: 0,
         swipeSkipped: 0,
+        swipeCopies: 0,
         bytesBefore: 0,
         bytesAfter: 0,
         conflicts: cfg.conflicts,
@@ -712,9 +781,13 @@ export function cleanChat(chat, settings, { apply = false } = {}) {
         if (cfg.cleanSwipes && i < lastIndex) next = pruneSwipes(next, stats);
         const work = pickWork(i);
         if (work) next = cleanMessageText(next, work, stats);
-        const before = utf8Length(JSON.stringify(msg));
-        stats.bytesBefore += before;
-        stats.bytesAfter += next === msg ? before : utf8Length(JSON.stringify(next));
+        // После чистки текста: копия в swipes должна совпасть с уже очищенным mes.
+        if (cfg.dropSwipeCopies && i < copiesKeepFrom && i < lastIndex) next = dropSwipeCopies(next, stats);
+        if (measure) {
+            const before = utf8Length(JSON.stringify(msg));
+            stats.bytesBefore += before;
+            stats.bytesAfter += next === msg ? before : utf8Length(JSON.stringify(next));
+        }
         if (next !== msg) {
             stats.touched++;
             stats.changed.push(i);

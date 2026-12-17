@@ -38,6 +38,12 @@
                         </label>
                         <small class="cc-hint">Остаётся тот вариант ответа, который сейчас на экране. У самого последнего сообщения свайпы не трогаются.</small>
 
+                        <label class="checkbox_label cc-check" for="chat_cleaner_swipe_copies">
+                            <input id="chat_cleaner_swipe_copies" type="checkbox">
+                            <span>Убирать копии свайпов у старых сообщений</span>
+                        </label>
+                        <small class="cc-hint">Даже у ответа с одним вариантом Таверна хранит текст и служебные данные второй раз. У старых ответов эти дубли уходят, сам ответ остаётся. Сообщения на экране не трогаются.</small>
+
                         <label class="checkbox_label cc-check" for="chat_cleaner_strip_html">
                             <input id="chat_cleaner_strip_html" type="checkbox">
                             <span>Снимать HTML-оформление</span>
@@ -48,13 +54,14 @@
                             <span class="cc-label">Свои блоки</span>
                         </div>
                         <small class="cc-hint">
-                            Впишите метку блока: <code>[МЕТКА]</code>, <code>&lt;тег&gt;</code>, <code>&#123;&#123;макрос&#125;&#125;</code> или <code>::БЛОК_START::</code>.
+                            Впишите метку блока: <code>[МЕТКА]</code>, <code>&lt;тег&gt;</code>, <code>&#123;&#123;макрос&#125;&#125;</code>, <code>::БЛОК_START::</code> или <code>&lt;--- БЛОК_START ---&gt;</code>.
                             Закрывающую метку вписывать не нужно: расширение само найдёт блок до <code>[/МЕТКА]</code>, <code>&lt;/тег&gt;</code> и так далее.
                         </small>
                         <div class="cc-legend">
                             <span class="cc-pill cc-tone-danger"><i class="fa-solid fa-scissors" aria-hidden="true"></i>Весь блок</span> удаляется вместе с текстом внутри.
                             <span class="cc-pill cc-tone-warn"><i class="fa-solid fa-code" aria-hidden="true"></i>Только код</span> текст внутри остаётся, уходят HTML, стили и <code>```код```</code>.
                         </div>
+                        <small class="cc-hint">Галочка слева от метки включает и выключает блок, не удаляя его. Корзина удаляет блок из списка.</small>
                         <div id="chat_cleaner_rules" class="cc-rules"></div>
                         <button type="button" id="chat_cleaner_add_rule" class="menu_button cc-btn cc-btn-quiet">
                             <i class="fa-solid fa-plus" aria-hidden="true"></i><span>Добавить блок</span>
@@ -114,6 +121,7 @@
                             <label class="cc-seg-opt cc-tone-warn"><input type="radio" name="chat_cleaner_backup_mode" value="ask"><span>Спрашивать</span></label>
                             <label class="cc-seg-opt cc-tone-danger"><input type="radio" name="chat_cleaner_backup_mode" value="off"><span>Не делать</span></label>
                         </div>
+                        <small class="cc-hint">«Всегда» — копия перед каждой очисткой. «Спрашивать» — в окне очистки будет галочка, делать ли копию в этот раз. «Не делать» — без копии, удалённое не вернуть.</small>
 
                         <span class="cc-label" id="chat_cleaner_backup_target_label">Куда сохранять</span>
                         <div class="cc-seg" role="radiogroup" aria-labelledby="chat_cleaner_backup_target_label">
