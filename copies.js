@@ -5,7 +5,7 @@
 //   copy  — «Имя чата - backup 2026-12-27 (1)»: их делают Chat Cleaner и SP Imagen, лежат в списке чатов;
 //   maybe — в имени есть backup или «копия», но сделаны они чем-то другим: сами мы их не отмечаем;
 //   auto  — chat_имя_20261227-101500.jsonl: их делает сама Таверна при сохранении, в списке чатов их не видно.
-import { fileSafe, backupStem } from './cleaner.js';
+import { backupStem, cleanText, compileSettings, fileSafe, newStats } from './cleaner.js';
 
 /** Столько последних автокопий персонажа остаётся без галочки. */
 export const AUTO_KEPT = 2;
@@ -28,82 +28,412 @@ export function parseSize(text) {
 
 const toItem = (kind, info) => ({
     kind,
+    id: `${kind === 'auto' ? 'auto' : 'chat'}|${info.file_name}`,
     file: String(info.file_name),
     name: withoutExt(info.file_name),
+    size: info.file_size ?? null,
     bytes: parseSize(info.file_size),
     messages: Number(info.chat_items) || 0,
-    lastDate: info.last_mes,
+    lastDate: info.last_mes === undefined ? null : String(info.last_mes),
     preview: String(info.mes ?? ''),
+    // Пришли только имена файлов: вес и число сообщений ещё неизвестны.
+    pending: info.chat_items === undefined,
 });
 
-/** Копии среди чатов персонажа. base — имя чата, с которого копия снята. */
-export function findCopies(chats) {
-    const found = [];
-    for (const info of chats) {
+/** Делит чаты персонажа на копии и обычные чаты. day и number — из имени копии. */
+export function sortChats(list) {
+    const copies = [];
+    const chats = [];
+    for (const info of list) {
         if (!info?.file_name) continue;
         const name = withoutExt(info.file_name);
         const match = RE_COPY.exec(name);
-        if (match) found.push({ ...toItem('copy', info), base: match[1], day: match[2], number: Number(match[3]) || 0 });
-        else if (RE_MAYBE.test(name)) found.push(toItem('maybe', info));
+        if (match) copies.push({ ...toItem('copy', info), root: rootOf(name), day: match[2], number: Number(match[3]) || 0 });
+        else if (RE_MAYBE.test(name)) copies.push(toItem('maybe', info));
+        else chats.push(toItem('chat', info));
     }
-    return found;
+    return { copies, chats };
 }
 
-/** Чаты, с которых могла быть снята копия. Их может быть два, если длинные имена укоротились до одного. */
-export function originalsOf(copy, chats) {
-    const names = chats.map(info => withoutExt(info?.file_name)).filter(name => name && name !== copy.name);
-    const exact = names.filter(name => same(name) === same(copy.base));
-    // Укороченное имя у соседних копий совпало бы с именем чата, поэтому по нему ищем только среди обычных чатов.
-    return exact.length ? exact : names.filter(name => !RE_COPY.test(name) && same(backupStem(name)) === same(copy.base));
+/** Имя чата, с которого всё началось. У копии с копии приставка «- backup дата» стоит дважды: снимаем обе. */
+export function rootOf(name) {
+    let root = name;
+    for (let match; (match = RE_COPY.exec(root));) root = match[1];
+    return root;
+}
+
+/** Чаты, с которых снята копия. Их может быть два, если длинные имена укоротились до одного. */
+export function chatsOf(copy, chats) {
+    const exact = chats.filter(chat => same(chat.name) === same(copy.root));
+    return exact.length ? exact : chats.filter(chat => same(backupStem(chat.name)) === same(copy.root));
+}
+
+/** Папки: по одной на чат, внутри его копии. Папка открытого чата первая. */
+export function makeFolders(copies, chats, current = []) {
+    const folders = new Map();
+    for (const item of copies) {
+        if (item.kind !== 'copy') continue;
+        const roots = chatsOf(item, chats);
+        const key = same(roots[0]?.name ?? item.root);
+        if (!folders.has(key)) folders.set(key, { key, name: roots[0]?.name ?? item.root, chats: roots, items: [] });
+        folders.get(key).items.push(item);
+    }
+    const open = new Set(current.filter(Boolean).map(name => same(fileSafe(name))));
+    for (const folder of folders.values()) {
+        folder.current = [...folder.chats, ...folder.items].some(item => open.has(same(item.name)));
+    }
+    return [...folders.values()].sort((a, b) => b.current - a.current);
+}
+
+// ---------- Имена для людей ----------
+
+const RE_STAMP = /(\d{4})[-_](\d{2})[-_](\d{2})[ _]?@(\d{2})h(\d{2})m(?:\d{2}s)?(?:\d{1,3}ms)?/;
+const letters = text => String(text).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+
+/** «2026-10-23» → «23 октября», а не этого года — с годом. */
+export function dayText(date, now = new Date()) {
+    const year = date.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' };
+    return date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', ...year }).replace(/\s*г\.$/, '');
 }
 
 /**
- * Решает, что отметить. Меняет переданные копии: locked, picked, reason.
- * @param {object[]} copies из findCopies
- * @param {object[]} chats все чаты персонажа
- * @param {string[]} current имена чатов, которые сейчас основные или открыты: они не удаляются никогда
- * @param {Map<string, {dates: Set, count: number}>} originals прочитанные исходные чаты: даты сообщений и их число
+ * Короткое имя чата: «от 13 октября», время и хвост («Branch #1», «imported»).
+ * Таверна называет чаты именем персонажа и датой, поэтому имя персонажа повторять незачем.
  */
-export function planCopies(copies, chats, current, originals) {
-    const main = new Set(current.filter(Boolean).map(name => same(fileSafe(name))));
-    const bases = copies.filter(item => item.kind === 'copy').flatMap(item => originalsOf(item, chats)).map(same);
-    const spare = new Map();
-    for (const item of copies) {
-        Object.assign(item, { locked: false, picked: false, reason: '' });
-        if (main.has(same(item.name))) {
-            Object.assign(item, { locked: true, reason: 'main' });
-        } else if (item.kind === 'maybe') {
-            item.reason = 'maybe';
-        } else if (bases.includes(same(item.name))) {
-            // С этой копии снимали другие копии: значит, в ней играли.
-            item.reason = 'played';
-        } else {
-            const known = originalsOf(item, chats).map(name => originals.get(name));
-            if (!known.length) item.reason = 'orphan';
-            else if (known.some(original => !original)) item.reason = 'unread';
-            else if (item.messages && !known.some(original => original.dates.has(item.lastDate) && original.count >= item.messages)) {
-                // Последнего сообщения копии нет в исходном чате: в ней играли дальше или исходный чат урезали.
-                item.reason = 'played';
-            } else {
-                item.picked = true;
-                const key = same(item.base);
-                spare.set(key, [...(spare.get(key) ?? []), item]);
-            }
-        }
-    }
-    // Последняя копия каждого чата остаётся как страховка.
-    for (const items of spare.values()) {
-        const [latest] = items.sort(newestFirst);
-        Object.assign(latest, { picked: false, reason: 'latest' });
-    }
-    return copies;
+export function chatLabel(name, characterName, now = new Date()) {
+    const match = RE_STAMP.exec(name);
+    if (!match || (match.index && letters(name.slice(0, match.index)) !== letters(characterName))) return { label: `«${name}»`, time: '', note: '' };
+    const [stamp, year, month, day, hour, minute] = match;
+    const note = name.slice(match.index + stamp.length).replace(/^[\s_-]+/, '');
+    return { label: `от ${dayText(new Date(+year, +month - 1, +day), now)}`, time: `${hour}:${minute}`, note };
 }
 
-function newestFirst(a, b) {
-    return b.day.localeCompare(a.day)
-        || (Date.parse(b.lastDate) || 0) - (Date.parse(a.lastDate) || 0)
-        || b.messages - a.messages
-        || b.number - a.number;
+// ---------- Сверка по сообщениям ----------
+
+const RE_COMMENT = /<!--[\s\S]*?-->/g;
+const RE_TAG = /<\/?[\p{L}!][^<>]*>/gu;
+const RE_SENTENCE_END = /[.!?…\n]+/u;
+const RE_NOT_LETTER = /[^\p{L}\p{N}]+/gu;
+
+/**
+ * Читает рассказ так, как он выглядел бы после очистки: без блоков из правил игрока и без вёрстки.
+ * Тогда копия до очистки и чат после неё совпадают, а пропавший или переписанный текст виден.
+ */
+export function storyReader(settings) {
+    const cfg = compileSettings({ ...settings, stripHtml: true, collapseSpaces: false });
+    return text => {
+        const cleaned = String(cleanText(text, cfg, newStats()) ?? '');
+        return cleaned.replace(RE_COMMENT, '\n').replace(RE_TAG, ' ').split(RE_SENTENCE_END)
+            .map(part => part.toLowerCase().replace(RE_NOT_LETTER, '')).filter(Boolean);
+    };
+}
+
+/** Правила, с которыми прочитан чат. Поменялись правила — опись устарела. */
+export const storyKey = settings => String(fnv(JSON.stringify(['v2', settings?.rules ?? [], settings?.protectedBlocks ?? '', settings?.keepPhrases ?? ''])));
+
+// В одном числе отпечаток предложения и его длина.
+const LONG = 4096;
+const pack = sentence => fnv(sentence) * LONG + Math.min(sentence.length, LONG - 1);
+const lengthOf = packed => packed % LONG;
+
+/**
+ * Краткая опись чата: по ней видно, какие сообщения в нём есть. Самих текстов в ней нет.
+ *   d — даты сообщений, h — отпечатки текста, f — 1: пишет игрок, 2: сообщение пустое,
+ *   c — отпечатки рассказа (текста без того, что убирает очистка), p — отпечатки его предложений,
+ *   s — даты остальных свайпов по номеру сообщения.
+ * Ищем сообщения по датам: очистка их не меняет. Потом сверяем рассказ.
+ */
+export function describe(messages, story = storyReader({})) {
+    const about = { d: [], h: [], f: [], c: [], p: [], s: {} };
+    messages.forEach((message, i) => {
+        const date = String(message?.send_date ?? '');
+        const text = String(message?.mes ?? '');
+        const sentences = story(text);
+        about.d.push(date);
+        about.h.push(fnv(text));
+        about.f.push((message?.is_user ? 1 : 0) + (text.trim() ? 0 : 2));
+        about.c.push(fnv(sentences.join('')));
+        about.p.push(sentences.map(pack));
+        const swipes = [...new Set((Array.isArray(message?.swipe_info) ? message.swipe_info : []).map(info => String(info?.send_date ?? '')))]
+            .filter(other => other && other !== date);
+        if (swipes.length) about.s[i] = swipes;
+    });
+    // После импорта у всех сообщений бывает одна дата или её нет совсем: тогда ищем ещё и по тексту.
+    about.weak = new Set(about.d.filter(Boolean)).size < about.d.length * 0.9;
+    return about;
+}
+
+function fnv(text) {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193);
+    return hash >>> 0;
+}
+
+const isUser = flag => (flag & 1) === 1;
+const isBlank = flag => (flag & 2) === 2;
+
+const RE_OLD_DATE = /^(\d{4})-(\d{1,2})-(\d{1,2}) ?@ ?(\d{1,2})h ?(\d{1,2})m ?(\d{1,2})s/;
+
+/** Время сообщения. Таверна в разные годы писала даты по-разному. Непонятная дата — NaN. */
+export function whenOf(date) {
+    const old = RE_OLD_DATE.exec(date);
+    if (old) return new Date(+old[1], +old[2] - 1, +old[3], +old[4], +old[5], +old[6]).getTime();
+    // Число — это время в миллисекундах.
+    if (/^\d{12,14}$/.test(date)) return Number(date);
+    return Date.parse(String(date).replace(/(\d)([ap]m)$/i, '$1 $2'));
+}
+
+const SMALL_EDIT = 0.05;
+
+/** Что стало с рассказом сообщения: 0 — на месте, 1 — мелкая правка, 2 — часть текста пропала или переписана. */
+function textLoss(part, i, whole, j) {
+    if (isBlank(part.f[i])) return 0;
+    if (isBlank(whole.f[j])) return 2;
+    if (part.h[i] === whole.h[j] || part.c[i] === whole.c[j]) return 0;
+    const there = new Set(whole.p[j]);
+    let all = 0;
+    let lost = 0;
+    for (const sentence of part.p[i]) {
+        all += lengthOf(sentence);
+        if (!there.has(sentence)) lost += lengthOf(sentence);
+    }
+    return !lost ? 0 : lost <= all * SMALL_EDIT ? 1 : 2;
+}
+
+const volume = (about, i) => about.p[i].reduce((sum, sentence) => sum + lengthOf(sentence), 0);
+
+/**
+ * Чего из чата part нет в чате whole.
+ * @returns {{own: number, changed: number, edited: number, tail: boolean, swipes: boolean, cleaned: boolean}}
+ *   own — сколько сообщений есть только в part; changed — в скольких пропал или переписан текст;
+ *   edited — в скольких мелкие правки; tail — отличается один последний ответ: его потом свайпнули или дописали;
+ *   swipes — в part есть свайпы, которых нет в whole; cleaned — тексты различаются только тем, что убирает очистка.
+ */
+export function compare(part, whole) {
+    const weak = part.weak || whole.weak;
+    // Без даты сообщение можно узнать только по тексту.
+    const key = (about, i) => (weak || !about.d[i] ? `${about.d[i]}|${about.c[i]}` : about.d[i]);
+    const places = new Map();
+    whole.d.forEach((_, i) => {
+        const k = key(whole, i);
+        if (places.has(k)) places.get(k).push(i);
+        else places.set(k, [i]);
+    });
+    const last = part.d.length - 1;
+    const missing = [];
+    const changed = [];
+    let edited = 0;
+    let swipes = false;
+    let cleaned = false;
+    let before = -1;
+    let lastPlace = -1;
+    part.d.forEach((_, i) => {
+        const found = places.get(key(part, i)) ?? [];
+        if (!found.length) return missing.push(i);
+        let at = 0;
+        let loss = textLoss(part, i, whole, found[0]);
+        for (let n = 1; loss && n < found.length; n++) {
+            const other = textLoss(part, i, whole, found[n]);
+            if (other < loss) [at, loss] = [n, other];
+        }
+        const [place] = found.splice(at, 1);
+        if (loss === 2) changed.push(i);
+        else if (loss === 1) edited++;
+        if (part.h[i] !== whole.h[place]) cleaned = true;
+        if (part.s[i]?.some(date => date !== whole.d[place] && !whole.s[place]?.includes(date))) swipes = true;
+        if (i === last - 1) before = place;
+        if (i === last) lastPlace = place;
+    });
+    const result = { own: missing.length, changed: changed.length, edited, tail: false, swipes, cleaned };
+    if (missing.length + changed.length !== 1 || (missing[0] ?? changed[0]) !== last || isUser(part.f[last])) return result;
+    if (changed.length) {
+        // Та же дата, а текст другой: ответ дописали. Если он стал короче, это уже потеря.
+        return lastPlace > 0 && !isBlank(whole.f[lastPlace]) && volume(whole, lastPlace) >= volume(part, last) ? { ...result, changed: 0, tail: true } : result;
+    }
+    const next = before + 1;
+    if (before < 0 || next >= whole.d.length || isUser(whole.f[next]) || isBlank(whole.f[next])) return result;
+    // Прежний ответ мог остаться среди свайпов: тогда не потеряется и он.
+    if (!weak && whole.s[next]?.includes(part.d[last])) return { ...result, own: 0 };
+    // Заменой считается только более поздний ответ. Или тот, после которого историю повели дальше.
+    const later = next + 1 < whole.d.length || whenOf(whole.d[next]) >= whenOf(part.d[last]);
+    return later ? { ...result, own: 0, tail: true } : result;
+}
+
+/** Описи не меняются, а план пересчитывается после каждого прочитанного файла: сравниваем каждую пару один раз. */
+const compared = new WeakMap();
+function compareOnce(part, whole) {
+    if (!compared.has(part)) compared.set(part, new WeakMap());
+    const results = compared.get(part);
+    if (!results.has(whole)) results.set(whole, compare(part, whole));
+    return results.get(whole);
+}
+
+/** Есть ли всё из item в файле other. need — что надо прочитать, чтобы ответить. */
+function check(item, other, known, failed) {
+    if (failed.has(other.id)) return { own: Infinity, broken: true };
+    const whole = known.get(other.id);
+    if (!whole) return { need: other };
+    const part = known.get(item.id);
+    if (!part) return failed.has(item.id) ? { own: Infinity, broken: true } : { need: item };
+    const result = compareOnce(part, whole);
+    const covered = !result.own && !result.changed;
+    return { ...result, covered, same: covered && !result.tail && whole.d.length === part.d.length };
+}
+
+/**
+ * Ищет, где ещё лежит история копии. later — файлы, которые читаем, только если не нашлось в first.
+ * broken — что-то не прочиталось, поэтому ответ «больше нигде нет» был бы неправдой.
+ * near — где все сообщения есть, но в changed из них другой текст.
+ */
+function judge(item, first, later, known, failed) {
+    let need = null;
+    let broken = false;
+    let near = null;
+    for (const [others, cheap] of [[first, true], [later, false]]) {
+        for (const other of others) {
+            const result = check(item, other, known, failed);
+            if (result.need) need ??= { file: result.need, cheap };
+            else if (result.covered) return { by: other, result };
+            else if (result.broken) broken = true;
+            else if (!result.own && !(near?.changed <= result.changed)) near = { file: other, changed: result.changed };
+        }
+        if (need) return { need };
+    }
+    return { broken, near };
+}
+
+/** Сколько сообщений копии не нашлось ни в одном из прочитанных файлов, которые остаются. null — посчитать нельзя. */
+function countOwn(items, everything, known) {
+    if (!items.length) return;
+    const holders = new Map();
+    for (const file of everything) for (const date of new Set(known.get(file.id)?.d)) holders.set(date, [...(holders.get(date) ?? []), file]);
+    for (const item of items) {
+        const part = known.get(item.id);
+        // Бэкап Таверны для копии не опора: он скоро сотрётся. И то, что само уйдёт, тоже.
+        const elsewhere = date => holders.get(date).some(file => file !== item && !file.advised && !(file.touched && file.picked) && (item.kind === 'auto' || file.kind !== 'auto'));
+        item.own = part && !part.weak ? part.d.filter(date => !elsewhere(date)).length : null;
+    }
+}
+
+/** Может ли история копии быть в этом чате: он не короче и закончился не раньше. */
+function mayHold(item, other) {
+    if (other === item || other.messages < item.messages) return false;
+    const [mine, its] = [whenOf(item.lastDate), whenOf(other.lastDate)];
+    return Number.isNaN(mine) || Number.isNaN(its) || its >= mine;
+}
+
+/** Самая полная копия: больше сообщений, потом более поздний последний ответ, потом более лёгкая, то есть уже очищенная. */
+const fullestFirst = (a, b) => b.messages - a.messages || (whenOf(b.lastDate) - whenOf(a.lastDate) || 0) || a.bytes - b.bytes || (b.day ?? '').localeCompare(a.day ?? '') || (b.number ?? 0) - (a.number ?? 0);
+
+/**
+ * Решает, какие копии предложить удалить. Отмечается только то, что целиком есть в другом файле, который остаётся.
+ * Копия, которую игрок отметил сам (touched и picked), скоро исчезнет, поэтому опираться на неё другим нельзя.
+ * Меняет копии: locked, advised, reason, by, found, own, near.
+ * @param {object} state folders, chats, auto, maybe; current — имена основного и открытого чата;
+ *   known — описи прочитанных файлов; failed — что прочитать не вышло; autoFirst — сначала автокопии
+ * @returns {{next: object|null, left: number}} что прочитать следующим и сколько копий ещё не сверено
+ */
+export function decide({ folders, chats, auto = [], maybe = [], current = [], known, failed = new Set(), autoFirst = false }) {
+    const open = new Set(current.filter(Boolean).map(name => same(fileSafe(name))));
+    const everything = [...chats, ...folders.flatMap(folder => folder.items), ...auto, ...maybe];
+    const needs = [];
+    let left = 0;
+    const settle = (item, first, later, order) => {
+        const verdict = judge(item, first, later, known, failed);
+        if (verdict.need) {
+            left++;
+            needs.push({ file: verdict.need.file, order: order + (verdict.need.cheap ? 0 : 1) });
+            Object.assign(item, { advised: false, reason: 'waiting', by: null });
+        } else if (verdict.by) {
+            Object.assign(item, { advised: true, reason: 'covered', by: verdict.by, found: verdict.result });
+        } else {
+            Object.assign(item, { advised: false, reason: verdict.broken ? 'unread' : 'own', by: null, own: null, near: verdict.near });
+        }
+        return verdict;
+    };
+
+    const leaving = item => Boolean(item.touched && item.picked && !item.locked);
+    // Копии, которые остаются: на них могут опираться бэкапы Таверны, но не наоборот — старые бэкапы она стирает сама.
+    const staying = [];
+    for (const folder of folders) {
+        for (const item of folder.items) Object.assign(item, { locked: open.has(same(item.name)), advised: false, reason: '', by: null });
+        const main = folder.items.filter(item => item.locked);
+        for (const item of main) item.reason = 'main';
+        const rest = folder.items.filter(item => !item.locked).sort(fullestFirst);
+        if (!rest.length) continue;
+        // Самая полная копия каждого чата остаётся как страховка.
+        const spare = rest.find(item => !leaving(item) && !failed.has(item.id));
+        if (spare) spare.reason = 'spare';
+        const keep = [...folder.chats, ...main, ...(spare ? [spare] : [])];
+        for (const item of rest.filter(item => item !== spare)) {
+            const elsewhere = chats.filter(chat => !folder.chats.includes(chat) && mayHold(item, chat));
+            const verdict = settle(item, keep, elsewhere, 0);
+            if (!verdict.need && !verdict.by && !leaving(item)) keep.push(item);
+        }
+        staying.push(...keep.filter(item => item.kind === 'copy'));
+    }
+
+    const newest = auto.filter(item => item.reason !== 'shared');
+    const lasting = newest.filter(item => !leaving(item));
+    const longest = Math.max(...lasting.map(item => item.messages));
+    const kept = lasting.slice(0, AUTO_KEPT);
+    for (const item of kept) Object.assign(item, { advised: false, reason: 'latest' });
+    // Последними могут оказаться автокопии только что начатого чата в пару сообщений, поэтому бережём и самую длинную.
+    const long = lasting.find(item => item.messages === longest);
+    if (long && !kept.includes(long)) {
+        Object.assign(long, { advised: false, reason: 'longest' });
+        kept.push(long);
+    }
+    const nearby = [...chats].sort((a, b) => open.has(same(b.name)) - open.has(same(a.name)));
+    const autoKeep = [...kept];
+    for (const item of newest) {
+        const places = [...nearby, ...staying].filter(other => mayHold(item, other));
+        if (kept.includes(item)) {
+            // Для веточки «чей это бэкап»: смотрим только среди уже прочитанного.
+            item.by = places.find(other => known.has(other.id) && check(item, other, known, failed).covered) ?? null;
+            continue;
+        }
+        const verdict = settle(item, places.slice(0, 1), [...places.slice(1), ...autoKeep], autoFirst ? -4 : 2);
+        if (!verdict.need && !verdict.by && !leaving(item)) autoKeep.push(item);
+    }
+
+    for (const item of maybe) {
+        Object.assign(item, { locked: open.has(same(item.name)) });
+        if (item.locked) {
+            Object.assign(item, { advised: false, reason: 'main' });
+            continue;
+        }
+        settle(item, [], [...nearby, ...staying].filter(other => mayHold(item, other)), 4);
+        // Кто сделал такой файл и зачем, неизвестно: подсказываем, но сами не отмечаем.
+        item.advised = false;
+    }
+
+    // Считаем в самом конце, когда прочитано всё нужное: раньше число было бы завышено.
+    if (!left) countOwn(everything.filter(item => item.reason === 'own'), everything, known);
+    needs.sort((a, b) => a.order - b.order);
+    // Напоследок остальные копии: страховка обязана читаться, а внутри копии может быть подпись, кто её сделал.
+    const unread = folders.flatMap(folder => folder.items).find(item => !known.has(item.id) && !failed.has(item.id));
+    return { next: needs[0]?.file ?? unread ?? null, left };
+}
+
+/** Копии, чьей истории не останется больше нигде, если удалить всё отмеченное. */
+export function onlyHere(picked, remaining, known, failed = new Set()) {
+    return picked.filter(item => !remaining.some(other => (item.kind === 'auto' || other.kind !== 'auto') && known.has(other.id) && check(item, other, known, failed).covered));
+}
+
+/** Порядок списка: new, old, heavy, light. */
+export function compareBy(order) {
+    if (order === 'heavy') return (a, b) => b.bytes - a.bytes;
+    if (order === 'light') return (a, b) => a.bytes - b.bytes;
+    const newer = (a, b) => timeOf(b) - timeOf(a) || (b.number ?? 0) - (a.number ?? 0);
+    return order === 'old' ? (a, b) => newer(b, a) : newer;
+}
+
+/** Когда сделана копия. У похожих на копии даты в имени может не быть: берём последнее сообщение. */
+export function timeOf(item) {
+    if (item.time) return item.time;
+    if (item.day) return new Date(`${item.day}T00:00:00`).getTime();
+    return Date.parse(item.lastDate) || 0;
 }
 
 // ---------- Автокопии Таверны ----------
@@ -117,13 +447,12 @@ export function autoKeys(cardName) {
 }
 
 /**
- * Автокопии одного персонажа, новые сверху. Галочки стоят у всех, кроме последних двух и самой длинной.
- * Самую длинную бережём, потому что последними могут оказаться копии только что начатого чата в пару сообщений.
+ * Автокопии одного персонажа, новые сверху.
  * @param {object[]} backups все автокопии Таверны
  * @param {string} cardName имя файла карточки без .png
  * @param {string[]} otherCards карточки остальных персонажей: с одинаковым ключом хозяина не узнать
  */
-export function planAuto(backups, cardName, otherCards) {
+export function findAuto(backups, cardName, otherCards) {
     const { key, old } = autoKeys(cardName);
     const others = new Set(otherCards.flatMap(card => Object.values(autoKeys(card))));
     const items = [];
@@ -131,22 +460,15 @@ export function planAuto(backups, cardName, otherCards) {
         const match = RE_AUTO.exec(String(info?.file_name ?? ''));
         if (!match || (match[1] !== key && match[1] !== old)) continue;
         const [, owner, year, month, day, hour, minute, second] = match;
-        const shared = others.has(owner);
         items.push({
             ...toItem('auto', info),
             time: new Date(+year, +month - 1, +day, +hour, +minute, +second).getTime(),
             locked: false,
-            picked: !shared,
-            reason: shared ? 'shared' : '',
+            advised: false,
+            reason: others.has(owner) ? 'shared' : '',
         });
     }
-    items.sort((a, b) => b.time - a.time);
-    const own = items.filter(item => item.picked);
-    for (const item of own.slice(0, AUTO_KEPT)) Object.assign(item, { picked: false, reason: 'latest' });
-    const longest = Math.max(...own.map(item => item.messages));
-    const kept = own.find(item => item.messages === longest);
-    if (kept?.picked) Object.assign(kept, { picked: false, reason: 'longest' });
-    return items;
+    return items.sort((a, b) => b.time - a.time);
 }
 
 // ---------- SHA-256 ----------

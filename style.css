@@ -753,14 +753,190 @@
     background-color: color-mix(in oklab, var(--tone) 40%, var(--cc-text));
 }
 
-.cc-copies-group {
-    margin-top: 20px;
+/* Что сейчас происходит: сверка идёт в фоне, а списком уже можно пользоваться. */
+.cc-copies-progress {
+    display: flex;
+    gap: 8px;
+    align-items: baseline;
+    margin: 8px 0 0;
+    font-size: calc(var(--mainFontSize) * 0.85);
+    line-height: 1.45;
+    font-variant-numeric: tabular-nums;
 }
 
-.cc-copies-head {
+/* Строка про сомнительные копии: слова слева, кнопка справа, на узком экране под ними. */
+.cc-copies .cc-copies-doubt {
+    flex-wrap: wrap;
+    align-items: center;
+}
+
+.cc-copies-doubt > span {
+    flex: 1 1 11em;
+}
+
+.cc-copies-doubt[hidden],
+.cc-copies-progress[hidden],
+.cc-copies-view[hidden],
+.cc-copies-hidden[hidden] {
+    display: none;
+}
+
+.cc-copies-progress i {
+    color: var(--cc-accent-ink);
+}
+
+/* Что показать и в каком порядке: два ряда переключателей над списком. */
+.cc-copies-view {
     display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    margin-top: 14px;
+}
+
+.cc-copies-choice {
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.cc-copies .cc-copies-choice .cc-label {
+    margin-top: 0;
+    font-size: calc(var(--mainFontSize) * 0.85);
+}
+
+.cc-copies-choice .cc-seg {
+    width: auto;
+}
+
+.cc-copies-list {
+    margin-top: 14px;
+}
+
+/* ---------- Папка чата: сверху сам чат, под ним его копии ---------- */
+
+.cc-folder {
+    border-top: 1px solid var(--cc-line);
+}
+
+.cc-folder:last-child {
+    border-bottom: 1px solid var(--cc-line);
+}
+
+.cc-folder-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding-inline-start: 6px;
+}
+
+.cc-copies .cc-folder-head input {
+    flex: none;
+    margin: 0;
+}
+
+.cc-copies .cc-folder-head input:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+/* Отмечена часть копий: в квадрате черта, а не галочка. */
+.cc-copies .cc-folder-head input:indeterminate::before {
+    transform: none;
+    clip-path: inset(40% 5%);
+    box-shadow: inset 1em 1em var(--cc-text);
+}
+
+.cc-folder-toggle {
+    display: grid;
+    flex: 1;
+    grid-template-columns: 1.4em minmax(0, 1fr) auto 1em;
+    align-items: center;
+    gap: 10px;
+    min-height: 48px;
+    margin: 0;
+    padding: 6px 6px 6px 0;
+    border: 0;
+    border-radius: var(--cc-radius);
+    background: none;
+    color: var(--cc-text);
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+}
+
+.cc-folder-toggle:focus-visible {
+    outline: 2px solid var(--cc-accent-ink);
+    outline-offset: 1px;
+}
+
+.cc-folder-toggle > i {
+    color: var(--cc-accent-ink);
+    text-align: center;
+}
+
+.cc-folder-toggle > .fa-chevron-down {
+    color: var(--cc-text);
+    font-size: 0.8em;
+    transition-property: rotate;
+    transition-duration: 150ms;
+}
+
+.cc-folder.is-open .fa-chevron-down {
+    rotate: 180deg;
+}
+
+@media (hover: hover) {
+    .cc-folder-toggle:hover {
+        background-color: var(--cc-surface);
+    }
+}
+
+.cc-folder-words {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+.cc-folder-name {
+    font-weight: 600;
+}
+
+.cc-folder-words small {
+    font-size: calc(var(--mainFontSize) * 0.85);
+    font-variant-numeric: tabular-nums;
+}
+
+/* Линия слева связывает чат с его копиями. */
+.cc-folder-body {
+    margin: 0 0 12px 14px;
+    padding-inline-start: 8px;
+    border-inline-start: 2px solid var(--cc-line);
+}
+
+.cc-folder-body[hidden] {
+    display: none;
+}
+
+.cc-folder-chat {
+    display: flex;
+    gap: 10px;
     align-items: baseline;
-    gap: 12px;
+    margin: 0 0 4px;
+    padding: 6px;
+    line-height: 1.4;
+    text-wrap: pretty;
+}
+
+.cc-folder-chat i {
+    width: 1.2em;
+    color: var(--cc-accent-ink);
+    text-align: center;
+}
+
+.cc-folder-body > .cc-hint {
+    padding: 2px 6px 6px;
 }
 
 .cc-copy {
@@ -772,10 +948,6 @@
     border-radius: var(--cc-radius);
     transition-property: background-color;
     transition-duration: 150ms;
-}
-
-.cc-copies-group > .cc-hint {
-    margin-bottom: 6px;
 }
 
 .cc-copy.is-picked {
@@ -818,6 +990,39 @@
 .cc-copy-why i {
     margin-inline-end: 6px;
     color: var(--tone-mark);
+}
+
+/* Веточка к чату в списке без папок. */
+.cc-copy-branch {
+    position: relative;
+    display: flex;
+    grid-column: 1 / -1;
+    gap: 8px;
+    align-items: baseline;
+    margin-inline-start: 34px;
+    padding-block: 2px 4px;
+    font-size: calc(var(--mainFontSize) * 0.85);
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+.cc-copy-branch::before {
+    content: "";
+    position: absolute;
+    inset-block-start: -4px;
+    inset-inline-start: -23px;
+    width: 16px;
+    height: calc(0.7em + 7px);
+    border: solid color-mix(in oklab, var(--cc-text) 75%, transparent);
+    border-width: 0 0 2px;
+    border-inline-start-width: 2px;
+    border-end-start-radius: 6px;
+}
+
+.cc-copy-branch i {
+    width: 1.2em;
+    color: var(--cc-accent-ink);
+    text-align: center;
 }
 
 /* Полный текст последнего сообщения: длинный прокручивается, а не обрезается. */
@@ -867,6 +1072,13 @@
     flex: 1 1 auto;
 }
 
+.cc-copies-hidden {
+    flex-basis: 100%;
+    font-size: calc(var(--mainFontSize) * 0.85);
+    line-height: 1.4;
+    text-align: center;
+}
+
 .cc-copies .cc-btn[disabled] {
     opacity: 0.5;
     cursor: default;
@@ -885,7 +1097,8 @@
 
 @media (prefers-reduced-motion: reduce) {
     .cc-spine,
-    .cc-copy {
+    .cc-copy,
+    .cc-folder-toggle > .fa-chevron-down {
         transition: none;
     }
 

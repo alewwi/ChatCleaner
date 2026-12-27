@@ -1,5 +1,6 @@
 import { backupName, cleanChat, compileSettings, DEFAULT_SETTINGS, freeName, parseMarker } from './cleaner.js';
 import { openCopies } from './copies-window.js';
+import { MARK } from './copies-reader.js';
 import { hasSpImagen, isSpImagenWorking, spareBytes, trimSpare } from './sp-imagen.js';
 
 const MODULE = 'chatCleaner';
@@ -292,7 +293,7 @@ function bindSettings() {
     });
     $('#chat_cleaner_analyze').on('click', () => analyze());
     $('#chat_cleaner_run').on('click', () => runCleaning());
-    $('#chat_cleaner_copies').on('click', () => openCopies({ title: 'Очистка Таверны', plural, postJson, lock: lockBusy }));
+    $('#chat_cleaner_copies').on('click', () => openCopies({ title: 'Очистка Таверны', plural, postJson, lock: lockBusy, settings: getSettings() }));
     renderRules();
     renderProtected();
     renderSummary();
@@ -455,6 +456,10 @@ async function makeBackup(ctx) {
 
     // Снимок до любых пауз: пока ждём сеть, другие расширения могут менять сообщения.
     const lines = takeSnapshot();
+    // Подпись внутри копии: кто её сделал, с какого чата и сколько в ней было сообщений.
+    const header = snapshotHeader(ctx);
+    header.chat_metadata[MARK] = { by: 'Chat Cleaner', chat: chatId, date: new Date().toISOString(), messages: lines.length - 1 };
+    lines[0] = JSON.stringify(header);
     const base = backupName(chatId, today());
     if (isGroup || settings.backupTarget === 'download') {
         // Одинаковые имена при скачивании браузер нумерует сам.
