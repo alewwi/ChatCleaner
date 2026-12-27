@@ -14,6 +14,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
     collapseSpaces: true,
     spacesKeepLast: 10,
     keepNames: false,
+    spImagenData: false,       // действует, только если установлен SP Imagen
     protectedBlocks: '',
     rules: [],
 });
@@ -546,13 +547,40 @@ const sameMarker = (a, b) => a.name.toLowerCase() === b.name.toLowerCase()
  * @param {Iterable<string>} taken занятые имена, без учёта регистра
  */
 export function freeName(base, taken) {
-    const busy = new Set([...taken].map(name => String(name).toLowerCase()));
-    if (!busy.has(base.toLowerCase())) return base;
+    const busy = new Set([...taken].map(name => String(name).normalize().toLowerCase()));
+    if (!busy.has(base.normalize().toLowerCase())) return base;
     for (let n = 1; ; n++) {
         const candidate = `${base} (${n})`;
-        if (!busy.has(candidate.toLowerCase())) return candidate;
+        if (!busy.has(candidate.normalize().toLowerCase())) return candidate;
     }
 }
+
+// Эти знаки SillyTavern молча вырезает из имени файла. Непарные половинки эмодзи диск заменяет на другой знак.
+const RE_NOT_IN_FILE_NAME = /[/?<>\\:*|"\u0000-\u001f\u0080-\u009f]|\p{Surrogate}/gu;
+// Имя файла — не длиннее 255 байт, в кириллице по 2 байта на букву. Длиннее SillyTavern обрезает вместе
+// с .jsonl, и такого чата нет в списке. Запас: « (9999)», «.jsonl» и хвост временного файла при записи.
+const BACKUP_NAME_BYTES = 255 - 7 - 6 - 11;
+
+/** Имя чата без знаков, которые SillyTavern вырезает из имени файла. */
+export const fileSafe = name => String(name).replace(RE_NOT_IN_FILE_NAME, '');
+
+/** Имя чата, с которого начинается имя его бэкапа: без лишних знаков и не длиннее, чем влезает. */
+export function backupStem(chatId) {
+    let room = BACKUP_NAME_BYTES - utf8Length(' - backup 2026-12-27');
+    let name = '';
+    for (const char of fileSafe(chatId)) {
+        room -= utf8Length(char);
+        if (room < 0) break;
+        name += char;
+    }
+    return name.trim() || 'chat';
+}
+
+/**
+ * Имя бэкапа ровно в том виде, в каком оно ляжет на диск. Иначе сравнение со списком чатов скажет «свободно»,
+ * и новая копия запишется поверх прежней. Длинным укорачивается только имя чата, дата остаётся.
+ */
+export const backupName = (chatId, date) => `${backupStem(chatId)} - backup ${date}`;
 
 /** Приводит настройки к рабочему виду. */
 export function compileSettings(settings) {

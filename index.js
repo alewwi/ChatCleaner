@@ -1,4 +1,6 @@
-import { cleanChat, compileSettings, DEFAULT_SETTINGS, freeName, parseMarker } from './cleaner.js';
+import { backupName, cleanChat, compileSettings, DEFAULT_SETTINGS, freeName, parseMarker } from './cleaner.js';
+import { openCopies } from './copies-window.js';
+import { hasSpImagen, isSpImagenWorking, spareBytes, trimSpare } from './sp-imagen.js';
 
 const MODULE = 'chatCleaner';
 // Папку берём из адреса модуля: расширение работает под любым именем папки и при установке «для всех».
@@ -187,6 +189,7 @@ function renderSummary() {
     const rules = s.rules.filter(r => r.enabled !== false && parseMarker(r.marker)).length;
     if (rules) what.push(`${rules} ${plural(rules, 'блок', 'блока', 'блоков')}`);
     if (s.collapseSpaces) what.push('пробелы');
+    if (cleansSpImagen(s)) what.push('данные SP Imagen');
     if (what.length) pill('fa-broom', `Чищу: ${what.join(', ')}`);
     else pill('fa-circle-pause', 'Чистить нечего: всё выключено', 'cc-tone-warn');
 
@@ -205,6 +208,34 @@ function plural(n, one, few, many) {
     if (d === 1 && h !== 11) return one;
     if (d >= 2 && d <= 4 && (h < 12 || h > 14)) return few;
     return many;
+}
+
+// ---------- Данные SP Imagen ----------
+
+/** Галочка действует, только пока SP Imagen установлен: без него сохранённое значение ни на что не влияет. */
+const cleansSpImagen = settings => Boolean(settings.spImagenData) && hasSpImagen();
+
+/** Показывает галочку, если SP Imagen на месте, и пишет рядом, сколько его лишних данных в открытом чате. */
+function renderSpImagen() {
+    const installed = hasSpImagen();
+    const box = $('#chat_cleaner_sp_box').prop('hidden', !installed);
+    // Взвешивание читает весь чат, поэтому считаем, только когда цифру видно.
+    if (!installed || !box.is(':visible')) return;
+    const { chat } = SillyTavern.getContext();
+    const bytes = chat?.length ? spareBytes(chat) : null;
+    $('#chat_cleaner_sp_weight').text(bytes === null ? '' : bytes ? mb(bytes) : 'в этом чате нет');
+}
+
+/** SP Imagen может загрузиться позже нас, поэтому проверяем его при каждом показе панели, а не один раз. */
+function watchSpImagen() {
+    const { eventSource, eventTypes } = SillyTavern.getContext();
+    const refresh = () => { renderSummary(); renderSpImagen(); };
+    // Раздел раскрывается анимацией: к следующему такту он уже видим.
+    $(document).on('click', '.chat-cleaner-settings .inline-drawer-toggle', () => setTimeout(refresh, 50));
+    for (const type of [eventTypes?.APP_READY, eventTypes?.CHAT_CHANGED]) {
+        if (type) eventSource.on(type, refresh);
+    }
+    refresh();
 }
 
 /** Поле «не трогать последних сообщений», привязанное к settings[key]. */
@@ -236,6 +267,7 @@ function bindSettings() {
     bindCheck('#chat_cleaner_strip_html', 'stripHtml');
     bindCheck('#chat_cleaner_collapse_spaces', 'collapseSpaces');
     bindCheck('#chat_cleaner_keep_names', 'keepNames');
+    bindCheck('#chat_cleaner_sp_imagen', 'spImagenData');
     const bindRadios = (name, key, fallback) => {
         const current = $(`input[name="${name}"][value="${settings[key]}"]`);
         (current.length ? current : $(`input[name="${name}"][value="${fallback}"]`)).prop('checked', true);
@@ -260,6 +292,7 @@ function bindSettings() {
     });
     $('#chat_cleaner_analyze').on('click', () => analyze());
     $('#chat_cleaner_run').on('click', () => runCleaning());
+    $('#chat_cleaner_copies').on('click', () => openCopies({ title: 'Очистка Таверны', plural, postJson, lock: lockBusy }));
     renderRules();
     renderProtected();
     renderSummary();
@@ -272,17 +305,20 @@ const num = n => Number(n).toLocaleString('ru-RU');
 /** Заметка в окне: предупреждение, риск или хорошая новость. Текст уже экранирован. */
 const note = (tone, icon, html) => `<p class="cc-note ${tone}"><i class="fa-solid ${icon}" aria-hidden="true"></i><span>${html}</span></p>`;
 
-function renderReport(stats, title, extraHtml = '') {
+function renderReport(stats, title, extraHtml = '', className = '') {
     const rows = [];
     const row = (icon, label, value) => rows.push(
         `<li><i class="fa-solid ${icon}" aria-hidden="true"></i><span>${label}</span><b>${value}</b></li>`);
-    row('fa-message', 'Изменится сообщений', `${num(stats.touched)} из ${num(stats.messages)}`);
+    const any = stats.touched || stats.spare;
+    // Какие сообщения заденет SP Imagen, знает только он, поэтому в этой цифре их нет.
+    if (stats.touched) row('fa-message', stats.spare ? 'Изменится сообщений без учёта SP Imagen' : 'Изменится сообщений', `${num(stats.touched)} из ${num(stats.messages)}`);
     if (stats.swipes) row('fa-clone', 'Уйдёт лишних свайпов', num(stats.swipes));
     if (stats.swipeFixes) row('fa-wrench', 'Починится сбитых свайпов', num(stats.swipeFixes));
     if (stats.swipeCopies) row('fa-copy', 'Уберётся копий свайпов', `у ${num(stats.swipeCopies)} сообщ.`);
     for (const [label, count] of Object.entries(stats.blocks)) row('fa-cube', `Блоков ${escapeHtml(label)}`, num(count));
     if (stats.htmlTags) row('fa-code', 'Снимется HTML-тегов', num(stats.htmlTags));
     if (stats.spaces) row('fa-text-width', 'Уберётся лишних пробелов', num(stats.spaces));
+    if (stats.spare) row('fa-image', 'Уйдёт данных SP Imagen', mb(stats.spare));
     const keepBlocks = stats.messages - stats.keepFrom;
     const keepSpaces = stats.messages - stats.spacesKeepFrom;
     if (keepBlocks === keepSpaces) {
@@ -309,14 +345,17 @@ function renderReport(stats, title, extraHtml = '') {
     if (stats.conflicts.length) {
         notes.push(note('cc-tone-warn', 'fa-shield-halved', `Правила ${stats.conflicts.map(escapeHtml).join(', ')} не сработают: эти блоки в защищённых.`));
     }
+    if (stats.spareFailed) {
+        notes.push(note('cc-tone-warn', 'fa-circle-info', 'SP Imagen не смог взвесить свои данные, поэтому они останутся как есть.'));
+    }
     if (stats.protectedSkipped) {
         notes.push(note('cc-tone-warn', 'fa-shield-halved', `В ${num(stats.protectedSkipped)} сообщ. очистка задела бы защищённый блок, поэтому они оставлены как есть.`));
     }
     return `
-        <div class="cc-report">
+        <div class="cc-report ${className}">
             <h3>${title}</h3>
-            ${stats.touched ? size : '<p class="cc-report-empty">Всё уже чисто: ни свайпов, ни кода, ни лишних пробелов.</p>'}
-            ${stats.touched ? `<ul class="cc-stats">${rows.join('')}</ul>` : ''}
+            ${any ? size : '<p class="cc-report-empty">Всё уже чисто: ни свайпов, ни кода, ни лишних пробелов.</p>'}
+            ${any ? `<ul class="cc-stats">${rows.join('')}</ul>` : ''}
             ${notes.join('')}
             ${extraHtml}
         </div>`;
@@ -351,18 +390,23 @@ function postJson(ctx, url, body) {
 
 /** Чат с диска без строки-заголовка, или null, если прочитать не удалось. */
 async function readChatFromDisk(ctx, chatId, character) {
+    return (await readRowsFromDisk(ctx, chatId, character))?.slice(1) ?? null;
+}
+
+/** Все строки файла чата вместе с заголовком, или null, если прочитать не удалось. */
+async function readRowsFromDisk(ctx, chatId, character) {
     const response = character
         ? await postJson(ctx, '/api/chats/get', { ch_name: character.name, file_name: chatId, avatar_url: character.avatar })
         : await postJson(ctx, '/api/chats/group/get', { id: chatId });
     if (!response.ok) return null;
     const data = await response.json();
-    return Array.isArray(data) ? data.slice(1) : null;
+    return Array.isArray(data) ? data : null;
 }
 
-/** Имена чатов персонажа без .jsonl, или null, если список получить не удалось. */
+/** Имена чатов персонажа без .jsonl, или null, если список получить не удалось. simple: без чтения самих чатов. */
 async function characterChatNames(ctx, character) {
     try {
-        const response = await postJson(ctx, '/api/characters/chats', { avatar_url: character.avatar });
+        const response = await postJson(ctx, '/api/characters/chats', { avatar_url: character.avatar, simple: true });
         if (!response.ok) return null;
         const list = await response.json();
         if (!list || typeof list !== 'object' || list.error) return null;
@@ -396,9 +440,10 @@ async function freeBackupName(ctx, character, base) {
  */
 function takeSnapshot() {
     const ctx = SillyTavern.getContext();
-    const header = { chat_metadata: { ...(ctx.chatMetadata ?? {}) }, user_name: 'unused', character_name: 'unused' };
-    return [header, ...ctx.chat].map(item => JSON.stringify(item));
+    return [snapshotHeader(ctx), ...ctx.chat].map(item => JSON.stringify(item));
 }
+
+const snapshotHeader = ctx => ({ chat_metadata: { ...(ctx.chatMetadata ?? {}) }, user_name: 'unused', character_name: 'unused' });
 
 /** @returns {Promise<{where: string, downloaded: boolean}>} */
 async function makeBackup(ctx) {
@@ -410,7 +455,7 @@ async function makeBackup(ctx) {
 
     // Снимок до любых пауз: пока ждём сеть, другие расширения могут менять сообщения.
     const lines = takeSnapshot();
-    const base = `${chatId} - backup ${today()}`;
+    const base = backupName(chatId, today());
     if (isGroup || settings.backupTarget === 'download') {
         // Одинаковые имена при скачивании браузер нумерует сам.
         downloadJsonl(base, lines);
@@ -423,6 +468,15 @@ async function makeBackup(ctx) {
         + `"avatar_url":${JSON.stringify(character.avatar)},"force":true,"chat":[${lines.join(',')}]}`;
     const saved = await postJson(ctx, '/api/chats/save', body);
     if (!saved.ok) throw new Error(`не удалось сохранить бэкап (${saved.status})`);
+    // Ответу сервера не верим на слово: перечитываем копию и сверяем построчно.
+    const rows = await readRowsFromDisk(ctx, name, character);
+    if (!rows) throw new Error(`копию «${name}» не получилось перечитать для проверки`);
+    if (rows.length !== lines.length || rows.some((row, i) => JSON.stringify(row) !== lines[i])) {
+        throw new Error(`копия «${name}» записалась с ошибкой, её можно удалить`);
+    }
+    // Копия, которой нет в списке чатов, бесполезна: её не открыть.
+    const names = await characterChatNames(ctx, character);
+    if (names && !names.some(other => other.normalize() === name.normalize())) throw new Error(`копии «${name}» нет в списке чатов`);
     return { where: `чат «${name}» в списке чатов персонажа`, downloaded: false };
 }
 
@@ -431,15 +485,22 @@ async function makeBackup(ctx) {
  * SillyTavern ждёт уже идущее сохранение всего секунду, а потом молча выходит, ничего не записав.
  * Большой чат пишется дольше секунды, поэтому повторяем, пока запись не подтвердится.
  */
-async function saveAndVerify(ctx, chatId) {
+async function saveAndVerify(ctx, chatId, cleaned, withSpare = false) {
     const character = ctx.groupId ? null : ctx.characters[ctx.characterId];
     for (let attempt = 0; attempt < 6; attempt++) {
         if (ctx.getCurrentChatId() !== chatId) return false;
+        // При перезагрузке чата SillyTavern сначала опустошает его, а потом читает с диска. Сохранить в этот миг —
+        // записать пустой чат вместо истории. Поэтому сохраняем, только пока на месте те же очищенные сообщения.
+        if (!cleaned.length || cleaned.some((msg, i) => ctx.chat[i] !== msg)) return false;
         // Отпечаток берём перед сохранением: расширения могут законно поменять сообщение и после очистки.
-        const expected = SillyTavern.getContext().chat.map(fingerprint);
+        const { chat } = SillyTavern.getContext();
+        const expected = chat.map(fingerprint);
+        // Данные SP Imagen в отпечаток не входят: их вес на диске сверяем отдельно.
+        const expectedSpare = withSpare ? spareBytes(chat) : 0;
         await ctx.saveChat();
         const onDisk = await readChatFromDisk(ctx, chatId, character);
-        if (onDisk && onDisk.length === expected.length && onDisk.every((msg, i) => fingerprint(msg) === expected[i])) {
+        if (onDisk && onDisk.length === expected.length && onDisk.every((msg, i) => fingerprint(msg) === expected[i])
+            && (!withSpare || spareBytes(onDisk) === expectedSpare)) {
             return true;
         }
         await sleep(1500);
@@ -449,6 +510,18 @@ async function saveAndVerify(ctx, chatId) {
 
 // ---------- Запуск ----------
 
+/** Чистка чата и удаление копий не идут одновременно. Возвращает false, если занято. */
+async function lockBusy(run) {
+    if (busy) return false;
+    busy = true;
+    try {
+        await run();
+    } finally {
+        busy = false;
+    }
+    return true;
+}
+
 /** Причина, по которой сейчас чистить нельзя, или null. */
 function blockedReason(ctx) {
     if (!ctx.getCurrentChatId() || !Array.isArray(ctx.chat) || !ctx.chat.length) return 'Сначала откройте чат.';
@@ -456,6 +529,7 @@ function blockedReason(ctx) {
     const swipeState = ctx.swipe?.state?.();
     if (swipeState && swipeState !== 'none') return 'Дождитесь окончания свайпа.';
     if (document.querySelector('#chat .edit_textarea')) return 'Сначала закончите редактирование сообщения.';
+    if (isSpImagenWorking(ctx.chat)) return 'SP Imagen сейчас рисует. Дождитесь картинки.';
     return null;
 }
 
@@ -465,12 +539,36 @@ function checkReady(ctx) {
     return !reason;
 }
 
+/**
+ * Что изменит очистка вместе с данными SP Imagen. Открытый чат не меняется: cleanChat кладёт новые сообщения
+ * в копию списка, а сами сообщения не правит. Вес в байтах — как у файла чата: со строкой-заголовком и переносами.
+ */
+function previewCleaning(ctx, settings) {
+    const cleaned = [...ctx.chat];
+    const stats = cleanChat(cleaned, withNames(settings, ctx), { apply: true });
+    const rest = new Blob([JSON.stringify(snapshotHeader(ctx))]).size + ctx.chat.length;
+    stats.bytesBefore += rest;
+    stats.bytesAfter += rest;
+    stats.spare = 0;
+    if (cleansSpImagen(settings)) {
+        const spare = spareBytes(ctx.chat);
+        // Часть этих данных лежит в свайпах, которые уйдут и так. Второй раз её не вычитаем.
+        const left = spareBytes(cleaned);
+        stats.spareFailed = spare === null || left === null;
+        if (!stats.spareFailed) {
+            stats.spare = spare;
+            stats.bytesAfter -= left;
+        }
+    }
+    return stats;
+}
+
 async function analyze() {
     if (busy) return;
     const ctx = SillyTavern.getContext();
     if (!checkReady(ctx)) return;
-    const stats = cleanChat(ctx.chat, withNames(getSettings(), ctx), { apply: false });
-    const title = stats.touched ? 'Вот что уйдёт' : 'Чистить нечего';
+    const stats = previewCleaning(ctx, getSettings());
+    const title = stats.touched || stats.spare ? 'Вот что уйдёт' : 'Чистить нечего';
     await ctx.callGenericPopup(renderReport(stats, title), ctx.POPUP_TYPE.TEXT, '', { wide: false });
 }
 
@@ -545,24 +643,32 @@ async function runCleaning() {
     let applied = false;
     let loaderShown = false;
     try {
-        const preview = cleanChat(ctx.chat, withNames(settings, ctx), { apply: false });
-        if (!preview.touched) {
-            toastr.info('В этом чате чистить нечего.', TITLE);
+        const preview = previewCleaning(ctx, settings);
+        if (!preview.touched && !preview.spare) {
+            toastr.info(preview.spareFailed
+                ? 'Чистить нечего, а свои данные SP Imagen взвесить не смог.'
+                : 'В этом чате чистить нечего.', TITLE);
             return;
         }
 
         const where = ctx.groupId || settings.backupTarget === 'download' ? 'скачается файлом' : 'появится в списке чатов персонажа';
+        const copyNote = note('cc-tone-ok', 'fa-floppy-disk', `<b>Вес копии: ${mb(preview.bytesBefore)}</b><br>`
+            + `Перед очисткой копия чата ${where}. Она дополнительно займёт столько места в памяти устройства, пока вы её не удалите.`);
         const backupNote = {
-            auto: note('cc-tone-ok', 'fa-floppy-disk', `Сначала сделаю копию чата: она ${where}.`),
-            ask: '',
+            auto: copyNote,
+            ask: `<div id="chat_cleaner_copy_note">${copyNote}</div>`,
             off: note('cc-tone-danger', 'fa-triangle-exclamation', 'Бэкап выключен: удалённое вернуть не получится.'),
         }[settings.backupMode] ?? '';
-        const popup = new ctx.Popup(renderReport(preview, 'Очистить чат?', backupNote), ctx.POPUP_TYPE.CONFIRM, '', {
+        const popup = new ctx.Popup(renderReport(preview, 'Очистить чат?', backupNote, 'cc-ask'), ctx.POPUP_TYPE.CONFIRM, '', {
             okButton: 'Очистить',
             cancelButton: 'Отмена',
             customInputs: settings.backupMode === 'ask'
                 ? [{ id: 'chat_cleaner_do_backup', label: 'Сделать бэкап перед очисткой', type: 'checkbox', defaultState: true }]
                 : null,
+        });
+        // Галочку сняли — копии не будет, и её вес больше ни к чему.
+        $(popup.dlg).find('#chat_cleaner_do_backup').on('change', e => {
+            $(popup.dlg).find('#chat_cleaner_copy_note').prop('hidden', !e.target.checked);
         });
         if (await popup.show() !== ctx.POPUP_RESULT.AFFIRMATIVE) return;
         assertSameChat();
@@ -572,25 +678,33 @@ async function runCleaning() {
 
         if (doBackup) {
             let backup;
+            const textAtCopy = ctx.chat.map(msg => msg?.mes);
+            const notice = toastr.info('Делаю копию чата и проверяю её…', TITLE, { timeOut: 0, extendedTimeOut: 0 });
             try {
                 backup = await makeBackup(ctx);
             } catch (error) {
                 console.error('[ChatCleaner] backup failed', error);
                 throw new Abort(`Бэкап не удался: ${error.message}. Чат не тронут.`);
+            } finally {
+                toastr.clear(notice);
             }
             if (backup.downloaded) {
                 // Скачивание может заблокировать браузер, а узнать об этом из страницы нельзя.
                 const confirmed = await ctx.callGenericPopup(
-                    `<div class="cc-report"><h3>Бэкап скачивается</h3>`
+                    `<div class="cc-report cc-ask"><h3>Бэкап скачивается</h3>`
                     + note('cc-tone-ok', 'fa-download', `Это ${escapeHtml(backup.where)}.`)
                     + note('cc-tone-warn', 'fa-circle-info', 'Браузер иногда молча блокирует скачивание. Проверьте, что файл появился, и только потом продолжайте.')
                     + '</div>',
                     ctx.POPUP_TYPE.CONFIRM, '', { okButton: 'Файл сохранён, очистить', cancelButton: 'Отмена' });
                 if (confirmed !== ctx.POPUP_RESULT.AFFIRMATIVE) throw new Abort('Очистка отменена. Чат не тронут.');
             } else {
-                toastr.success(`Бэкап: ${backup.where}`, TITLE);
+                toastr.success(`Копия проверена: ${backup.where}`, TITLE);
             }
             assertSameChat();
+            // Пришло или изменилось сообщение, которого нет в копии: чистить по старой копии нельзя.
+            if (ctx.chat.length !== textAtCopy.length || ctx.chat.some((msg, i) => msg?.mes !== textAtCopy[i])) {
+                throw new Abort('Пока делалась копия, чат изменился. Чат не тронут, нажмите «Очистить чат» ещё раз.');
+            }
         }
 
         // Дальше чат меняется в памяти, а сохранение и пересчёт токенов могут идти долго.
@@ -603,9 +717,13 @@ async function runCleaning() {
         // Мегабайты уже посчитаны для окна подтверждения: второй подсчёт только задержал бы очистку.
         const stats = cleanChat(ctx.chat, withNames(settings, ctx), { apply: true, measure: false });
         applied = true;
+        // После чистки свайпов, как в предпросмотре. Копия к этому моменту уже записана.
+        const withSpare = preview.spare > 0;
+        if (withSpare) trimSpare(ctx.chat);
+        const cleaned = [...ctx.chat];
         await recountTokens(ctx, stats.changed);
         assertSameChat();
-        const persisted = await saveAndVerify(ctx, chatId);
+        const persisted = await saveAndVerify(ctx, chatId, cleaned, withSpare);
         if (!persisted) {
             // Очищенный чат остался только в памяти. Возвращаем то, что на диске, чтобы не смешать версии.
             if (ctx.getCurrentChatId() === chatId) await ctx.reloadCurrentChat();
@@ -706,6 +824,7 @@ jQuery(async () => {
         const html = await renderExtensionTemplateAsync(FOLDER, 'settings');
         $('#extensions_settings2').append(html);
         bindSettings();
+        watchSpImagen();
         watchTheme();
     } catch (error) {
         console.error(`[ChatCleaner] не удалось загрузить панель из ${FOLDER}`, error);

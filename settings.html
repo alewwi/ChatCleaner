@@ -50,6 +50,15 @@
                         </label>
                         <small class="cc-hint">Цвета, рамки и вёрстка уходят, слова остаются. Стили, скрипты и картинки удаляются целиком. Свои теги вроде &lt;мысли&gt; и блоки <code>```кода```</code> не трогаются.</small>
 
+                        <div id="chat_cleaner_sp_box" hidden>
+                            <label class="checkbox_label cc-check" for="chat_cleaner_sp_imagen">
+                                <input id="chat_cleaner_sp_imagen" type="checkbox">
+                                <span>Данные SP Imagen</span>
+                                <span id="chat_cleaner_sp_weight" class="cc-weight"></span>
+                            </label>
+                            <small class="cc-hint">У старых картинок уходит текст истории, который читал режиссёр: он и так есть в чате. В просмотре промптов у них пропадёт только вкладка «Собранные RP-посты». У свежих картинок он останется, их число задаётся в SP Imagen. Сами картинки, промпты и начатые картинки не трогаются.</small>
+                        </div>
+
                         <div class="cc-field-head">
                             <span class="cc-label">Свои блоки</span>
                         </div>
@@ -129,6 +138,26 @@
                             <label class="cc-seg-opt"><input type="radio" name="chat_cleaner_backup_target" value="download"><span><i class="fa-solid fa-download" aria-hidden="true"></i>Файлом</span></label>
                         </div>
                         <small class="cc-hint">Отдельный чат появится в списке чатов персонажа: «Имя чата - backup дата». Бэкап группового чата всегда скачивается файлом.</small>
+                    </section>
+                </div>
+            </div>
+
+            <div class="inline-drawer cc-sub">
+                <div class="inline-drawer-toggle inline-drawer-header cc-sub-header">
+                    <span><i class="fa-solid fa-box-archive" aria-hidden="true"></i>Очистка Таверны</span>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div class="inline-drawer-content cc-sub-content">
+                    <section class="cc-section">
+                        <h4 class="cc-h">Копии чатов</h4>
+                        <small class="cc-hint">Копии спасают, если чат испортится, но со временем могут занять больше места, чем сами чаты. Кнопка найдёт копии выбранного персонажа, а вы решите, какие удалить.</small>
+                        <button type="button" id="chat_cleaner_copies" class="menu_button cc-btn cc-btn-quiet">
+                            <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i><span>Найти копии</span>
+                        </button>
+                        <span class="cc-label">Что найдётся</span>
+                        <small class="cc-hint">Копии от Chat Cleaner и SP Imagen: «Имя чата - backup дата». И автокопии, которые Таверна делает сама при сохранении, обычно до 50 на персонажа. В списке чатов их не видно.</small>
+                        <span class="cc-label">Что останется</span>
+                        <small class="cc-hint">Основной чат не удаляется никогда, даже если это копия. Без галочки остаются последняя копия каждого чата, две последние автокопии, самая длинная автокопия и копии, в которых играли дальше. Ветки и чекпоинты в список не попадают.</small>
                     </section>
                 </div>
             </div>

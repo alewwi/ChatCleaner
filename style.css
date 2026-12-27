@@ -11,8 +11,8 @@
  * Второстепенный текст не приглушается цветом: в бледных темах ему нужно 94% яркости текста,
  * поэтому второстепенность передаётся размером и начертанием.
  */
-.chat-cleaner-settings,
-.cc-report {
+/* :is(): браузер без :has() пропустит только окно, а не всё правило. */
+:is(.chat-cleaner-settings, .cc-report, .popup:has(.cc-report)) {
     --cc-text: var(--SmartThemeBodyColor);
     --cc-muted: var(--SmartThemeBodyColor);
     --cc-accent-ink: color-mix(in oklab, var(--SmartThemeQuoteColor) 60%, var(--SmartThemeBodyColor));
@@ -27,7 +27,7 @@
 
 /* Двойной класс: тон должен перебивать тон по умолчанию у пилюль, сегментов и заметок. */
 /* Цвет держат значки, рамки и лёгкий фон. Сам текст всегда цвета текста темы: так он читается и в бледных темах. */
-.chat-cleaner-settings, .cc-report, .cc-pill, .cc-seg-opt, .cc-note {
+.chat-cleaner-settings, .cc-report, .cc-pill, .cc-seg-opt, .cc-note, .cc-copy-why {
     --tone-mark: color-mix(in oklab, var(--tone) 40%, var(--cc-text));
 }
 .chat-cleaner-settings .cc-tone-ok, .cc-report .cc-tone-ok { --tone: var(--cc-ok); }
@@ -157,7 +157,7 @@
  * она почти не отличается от включённой. Здесь выключенная — пустой квадрат с рамкой,
  * включённая — залитая цветом текста, а значок берёт контрастный цвет, который тема считает сама.
  */
-.chat-cleaner-settings input[type="checkbox"] {
+:is(.chat-cleaner-settings, .popup:has(.cc-report)) input[type="checkbox"] {
     width: 18px;
     height: 18px;
     outline: none;
@@ -172,23 +172,34 @@
     transition-duration: 150ms;
 }
 
-.chat-cleaner-settings input[type="checkbox"]:checked {
+:is(.chat-cleaner-settings, .popup:has(.cc-report)) input[type="checkbox"]:checked {
     border-color: var(--SmartThemeBodyColor);
     background-color: var(--SmartThemeBodyColor);
 }
 
-.chat-cleaner-settings input[type="checkbox"]::before {
+:is(.chat-cleaner-settings, .popup:has(.cc-report)) input[type="checkbox"]::before {
     width: 11px;
     height: 11px;
 }
 
-.chat-cleaner-settings input[type="checkbox"]:focus-visible {
+/*
+ * Галочка лежит на квадрате цвета текста, поэтому её цвет считаем от него же: на тёмном — белая, на светлом — чёрная.
+ * Таверна считает его отдельно, и в некоторых светлых темах выходило чёрное на чёрном.
+ */
+@supports (color: rgb(from red calc((128 - r) * 1000) g b)) {
+    :is(.chat-cleaner-settings, .popup:has(.cc-report)) input[type="checkbox"]::before {
+        --cc-tick: calc((128 - (0.299 * r + 0.587 * g + 0.114 * b)) * 1000);
+        box-shadow: inset 1em 1em rgb(from var(--SmartThemeBodyColor) var(--cc-tick) var(--cc-tick) var(--cc-tick) / 1);
+    }
+}
+
+:is(.chat-cleaner-settings, .popup:has(.cc-report)) input[type="checkbox"]:focus-visible {
     outline: 2px solid var(--cc-accent-ink);
     outline-offset: 2px;
 }
 
 @media (hover: hover) {
-    .chat-cleaner-settings input[type="checkbox"]:not(:checked):hover {
+    :is(.chat-cleaner-settings, .popup:has(.cc-report)) input[type="checkbox"]:not(:checked):hover {
         border-color: var(--SmartThemeBodyColor);
     }
 }
@@ -283,6 +294,14 @@
 
 .chat-cleaner-settings .cc-check {
     margin-top: 6px;
+}
+
+/* Вес данных рядом с галочкой: цифра прижата к правому краю, чтобы не читалась частью названия. */
+.chat-cleaner-settings .cc-weight {
+    margin-inline-start: auto;
+    color: var(--cc-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
 }
 
 /* SillyTavern делает все <small> полупрозрачными (opacity: 0.7). Подсказки и так приглушены цветом,
@@ -606,9 +625,279 @@
     text-align: center;
 }
 
+/* ---------- Кнопки под окнами ---------- */
+
+/*
+ * Главную кнопку окна Таверна красит в тёмно-красный, а подпись оставляет цвета темы: в светлых темах
+ * выходит тёмное по тёмному. В окнах расширения кнопки берут фон и текст темы, как в панели.
+ */
+.popup:has(.cc-report) .popup-controls .menu_button {
+    border: 1px solid color-mix(in oklab, var(--cc-text) 75%, transparent) !important;
+    background-color: var(--SmartThemeBlurTintColor) !important;
+    background-image: none;
+    color: var(--cc-text) !important;
+    filter: none !important;
+}
+
+@supports (color: rgb(from red r g b / 1)) {
+    /* Окно плотное: в полупрозрачных темах сквозь него просвечивал чат, и текст терялся. */
+    .popup:has(.cc-report) {
+        background-color: rgb(from var(--SmartThemeBlurTintColor) r g b / 1) !important;
+    }
+
+    .popup:has(.cc-report) .popup-controls .menu_button {
+        background-color: rgb(from var(--SmartThemeBlurTintColor) r g b / 1) !important;
+    }
+}
+
+.popup:has(.cc-report) .popup-controls .menu_button:focus-visible {
+    outline: 2px solid var(--cc-accent-ink);
+    outline-offset: 2px;
+}
+
+@media (hover: hover) {
+    .popup:has(.cc-report) .popup-controls .menu_button:hover {
+        box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--cc-text) 75%, transparent);
+    }
+}
+
+/* Кнопка, после которой что-то удалится: красная двойная рамка и жирная подпись. */
+.popup:has(.cc-ask) .popup-controls .popup-button-ok {
+    font-weight: 600;
+    border-color: color-mix(in oklab, var(--cc-danger) 40%, var(--cc-text)) !important;
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--cc-danger) 40%, var(--cc-text)) !important;
+}
+
+/* ---------- Окно «Копии чатов» ---------- */
+
+/* Полка с копиями: корешок — одна копия, высота по весу. Все стоят на одной линии, отмеченные — красные в полоску. */
+.cc-shelf {
+    display: flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 84px;
+    padding: 14px 8px 0;
+    border-bottom: 3px solid color-mix(in oklab, var(--cc-text) 55%, transparent);
+    overflow: hidden;
+}
+
+.cc-shelf[hidden],
+.cc-copies-bar[hidden] {
+    display: none;
+}
+
+.cc-spine {
+    --tone: var(--cc-ok);
+    flex: 1 1 0;
+    min-width: 2px;
+    max-width: 18px;
+    height: var(--height);
+    border-radius: 2px 2px 0 0;
+    background-color: color-mix(in oklab, var(--tone) 40%, var(--cc-text));
+    cursor: pointer;
+    transform-origin: bottom;
+    transition-property: scale, translate, opacity, background-color, box-shadow;
+    transition-duration: 150ms;
+    transition-timing-function: ease-out;
+}
+
+/* Между группами промежуток: копии, автокопии, похожие. */
+.cc-spine[data-kind="auto"]:not([data-kind="auto"] ~ [data-kind="auto"]):not(:first-child),
+.cc-spine[data-kind="maybe"]:not([data-kind="maybe"] ~ [data-kind="maybe"]):not(:first-child) {
+    margin-inline-start: 10px;
+}
+
+.cc-spine.is-picked,
+.cc-key.is-picked::before {
+    --tone: var(--cc-danger);
+    /* Полосы, а не только цвет: отмеченное видно и тем, кто не различает красный и зелёный. */
+    background-image: repeating-linear-gradient(135deg, transparent 0 3px, color-mix(in oklab, var(--cc-text) 45%, transparent) 3px 5px);
+}
+
+.cc-spine.is-gone {
+    translate: 0 40px;
+    opacity: 0;
+    transition-duration: 220ms;
+}
+
+@media (hover: hover) {
+    .cc-spine:hover {
+        scale: 1 1.08;
+        box-shadow: 0 0 0 1px var(--cc-text);
+    }
+}
+
+.cc-copies-sum {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 2px 12px;
+    margin: 10px 0 0;
+    font-variant-numeric: tabular-nums;
+}
+
+.cc-copies-sum b {
+    font-size: 1.2em;
+}
+
+/* Квадратик у слов «Освободится» и «Останется» объясняет цвета полки. */
+.cc-key::before {
+    --tone: var(--cc-ok);
+    content: "";
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    margin-inline-end: 7px;
+    border-radius: 2px;
+    background-color: color-mix(in oklab, var(--tone) 40%, var(--cc-text));
+}
+
+.cc-copies-group {
+    margin-top: 20px;
+}
+
+.cc-copies-head {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+}
+
+.cc-copy {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0 8px;
+    padding: 6px;
+    border-radius: var(--cc-radius);
+    transition-property: background-color;
+    transition-duration: 150ms;
+}
+
+.cc-copies-group > .cc-hint {
+    margin-bottom: 6px;
+}
+
+.cc-copy.is-picked {
+    background-color: color-mix(in oklab, var(--cc-danger) 8%, transparent);
+}
+
+.cc-copy + .cc-copy {
+    margin-top: 2px;
+}
+
+.cc-copy-main {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 10px;
+    min-height: 40px;
+    cursor: pointer;
+}
+
+.cc-copies .cc-copy-main input {
+    margin: 0;
+}
+
+.cc-copy-main:has(input:disabled),
+.cc-copies .cc-copy-main input:disabled {
+    cursor: default;
+}
+
+.cc-copy-words {
+    display: flex;
+    flex-direction: column;
+    overflow-wrap: anywhere;
+    line-height: 1.4;
+}
+
+.cc-copy-words small {
+    font-size: calc(var(--mainFontSize) * 0.85);
+}
+
+.cc-copy-why i {
+    margin-inline-end: 6px;
+    color: var(--tone-mark);
+}
+
+/* Полный текст последнего сообщения: длинный прокручивается, а не обрезается. */
+.cc-copy-preview {
+    grid-column: 1 / -1;
+    max-height: 12em;
+    margin: 4px 0 6px;
+    padding: 8px 10px;
+    border-radius: var(--cc-radius);
+    background-color: var(--cc-surface);
+    font-size: calc(var(--mainFontSize) * 0.9);
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    overflow-y: auto;
+}
+
+.cc-copy.is-found {
+    animation: cc-found 1.2s ease-out;
+}
+
+@keyframes cc-found {
+    from { box-shadow: inset 0 0 0 2px var(--cc-accent-ink); }
+    to { box-shadow: inset 0 0 0 2px transparent; }
+}
+
+/* Кнопки всегда под рукой: список бывает на полсотни строк. */
+.cc-copies-bar {
+    position: sticky;
+    bottom: -1px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 16px;
+    padding-block: 10px;
+    border-top: 1px solid var(--cc-line);
+    background-color: var(--SmartThemeBlurTintColor);
+}
+
+@supports (color: rgb(from red r g b / 1)) {
+    .cc-copies-bar {
+        background-color: rgb(from var(--SmartThemeBlurTintColor) r g b / 1);
+    }
+}
+
+.cc-copies-bar .cc-btn {
+    flex: 1 1 auto;
+}
+
+.cc-copies .cc-btn[disabled] {
+    opacity: 0.5;
+    cursor: default;
+}
+
+.chat-cleaner-settings .cc-btn-danger {
+    flex-basis: 100%;
+    font-weight: 600;
+    border-color: color-mix(in oklab, var(--cc-danger) 40%, var(--cc-text)) !important;
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--cc-danger) 40%, var(--cc-text));
+}
+
+.chat-cleaner-settings .cc-btn-danger i {
+    color: color-mix(in oklab, var(--cc-danger) 40%, var(--cc-text));
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .cc-spine,
+    .cc-copy {
+        transition: none;
+    }
+
+    .cc-copy.is-found {
+        animation: none;
+        box-shadow: inset 0 0 0 2px var(--cc-accent-ink);
+    }
+}
+
 @media (prefers-reduced-motion: reduce) {
     .chat-cleaner-settings .cc-btn,
-    .chat-cleaner-settings input[type="checkbox"],
+    :is(.chat-cleaner-settings, .popup:has(.cc-report)) input[type="checkbox"],
     .cc-seg-opt span {
         transition: none;
     }
