@@ -1,5 +1,5 @@
 // Чтение копий для сверки: отдельный поток и память о том, что уже прочитано.
-import { describe, storyKey, storyReader } from './copies.js';
+import { describe, markLost, storyKey, storyReader, storyText } from './copies.js';
 
 /** Ключ, под которым Chat Cleaner подписывает свои копии (в chat_metadata). */
 export const MARK = 'chat_cleaner_copy';
@@ -8,7 +8,30 @@ export const MARK = 'chat_cleaner_copy';
  * Читает файл и возвращает его опись. Работает и в потоке, и на странице.
  * etag — отпечаток файла с прошлого чтения: если он тот же, тело не качаем и возвращаем null.
  */
-export async function readAbout({ url, headers, body, lines, rules, etag }) {
+export async function readAbout(request) {
+    const { rows, etag } = await readRows(request) ?? {};
+    return rows ? { ...describe(rows.slice(1), storyReader(request.rules)), mark: rows[0]?.chat_metadata?.[MARK] ?? null, etag } : null;
+}
+
+/** Тексты сообщений для показа. texts — номера сообщений и отпечатки того, что от них есть в другом файле. */
+async function readTexts(request) {
+    const { rows } = await readRows(request);
+    const textOf = storyText(request.rules);
+    return request.texts.map(({ i, there }) => {
+        const message = rows[i + 1] ?? {};
+        const mes = String(message.mes ?? '');
+        const story = markLost(textOf(mes), there);
+        // Очистка убрала бы всё: показываем как есть, иначе казалось бы, что сообщение пустое.
+        const { extra } = message;
+        const media = Boolean(extra && [extra.image, extra.video, extra.file, ...[extra.media, extra.files, extra.image_swipes].flat()].some(Boolean));
+        return { name: String(message.name ?? ''), date: String(message.send_date ?? ''), media, parts: story.length ? story : markLost(mes, there) };
+    });
+}
+
+/** Что просят: опись файла или тексты нескольких сообщений. */
+export const answerTo = request => (request.texts ? readTexts(request) : readAbout(request));
+
+async function readRows({ url, headers, body, lines, etag }) {
     const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) });
     if (!response.ok) throw Object.assign(new Error(`${url}: ${response.status}`), { status: response.status });
     const tag = response.headers.get('ETag');
@@ -26,7 +49,7 @@ export async function readAbout({ url, headers, body, lines, rules, etag }) {
         rows = await response.json();
     }
     if (!Array.isArray(rows) || !rows.length) throw new Error(`${url}: пустой ответ`);
-    return { ...describe(rows.slice(1), storyReader(rules)), mark: rows[0]?.chat_metadata?.[MARK] ?? null, etag: tag };
+    return { rows, etag: tag };
 }
 
 /** @returns {{read: (request: object) => Promise<object>, close: () => void}} */
@@ -68,7 +91,7 @@ export function openReader() {
     return {
         async read(request) {
             await ready;
-            if (!worker) return readAbout(request);
+            if (!worker) return answerTo(request);
             return new Promise((resolve, reject) => {
                 const job = ++jobs;
                 waiting.set(job, { resolve, reject });

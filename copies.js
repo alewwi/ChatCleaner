@@ -120,12 +120,35 @@ const RE_NOT_LETTER = /[^\p{L}\p{N}]+/gu;
  * Тогда копия до очистки и чат после неё совпадают, а пропавший или переписанный текст виден.
  */
 export function storyReader(settings) {
+    const textOf = storyText(settings);
+    return text => textOf(text).split(RE_SENTENCE_END).map(lettersOf).filter(Boolean);
+}
+const lettersOf = part => part.toLowerCase().replace(RE_NOT_LETTER, '');
+
+/** Сам рассказ, без блоков и вёрстки. */
+export function storyText(settings) {
     const cfg = compileSettings({ ...settings, stripHtml: true, collapseSpaces: false });
-    return text => {
-        const cleaned = String(cleanText(text, cfg, newStats()) ?? '');
-        return cleaned.replace(RE_COMMENT, '\n').replace(RE_TAG, ' ').split(RE_SENTENCE_END)
-            .map(part => part.toLowerCase().replace(RE_NOT_LETTER, '')).filter(Boolean);
-    };
+    return text => String(cleanText(text, cfg, newStats()) ?? '').replace(RE_COMMENT, '\n').replace(RE_TAG, ' ');
+}
+
+/**
+ * Рассказ по кусочкам для показа: [текст, нет ли его в другом файле].
+ * @param {string} text рассказ из storyText
+ * @param {number[]|null} there отпечатки предложений того же сообщения в другом файле; null — сравнивать не с чем
+ */
+export function markLost(text, there) {
+    const short = text.replace(/[^\S\n]+/g, ' ').replace(/ ?\n ?/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    if (!short) return [];
+    if (!there) return [[short, false]];
+    const known = new Set(there);
+    const parts = [];
+    for (const piece of short.match(/[^.!?…\n]*[.!?…\n]+|[^.!?…\n]+$/gu) ?? [short]) {
+        const sentence = lettersOf(piece);
+        const lost = sentence ? !known.has(pack(sentence)) : Boolean(parts.at(-1)?.[1]);
+        if (parts.at(-1)?.[1] === lost) parts.at(-1)[0] += piece;
+        else parts.push([piece, lost]);
+    }
+    return parts;
 }
 
 /** Правила, с которыми прочитан чат. Поменялись правила — опись устарела. */
@@ -200,6 +223,9 @@ function textLoss(part, i, whole, j) {
     return !lost ? 0 : lost <= all * SMALL_EDIT ? 1 : 2;
 }
 
+/** По чему узнаём сообщение. Без даты — только по тексту. */
+const keyOf = (about, i, weak) => (weak || !about.d[i] ? `${about.d[i]}|${about.c[i]}` : about.d[i]);
+
 const volume = (about, i) => about.p[i].reduce((sum, sentence) => sum + lengthOf(sentence), 0);
 
 /**
@@ -211,8 +237,7 @@ const volume = (about, i) => about.p[i].reduce((sum, sentence) => sum + lengthOf
  */
 export function compare(part, whole) {
     const weak = part.weak || whole.weak;
-    // Без даты сообщение можно узнать только по тексту.
-    const key = (about, i) => (weak || !about.d[i] ? `${about.d[i]}|${about.c[i]}` : about.d[i]);
+    const key = (about, i) => keyOf(about, i, weak);
     const places = new Map();
     whole.d.forEach((_, i) => {
         const k = key(whole, i);
@@ -331,7 +356,8 @@ const fullestFirst = (a, b) => b.messages - a.messages || (whenOf(b.lastDate) - 
  * Меняет копии: locked, advised, reason, by, found, own, near.
  * @param {object} state folders, chats, auto, maybe; current — имена основного и открытого чата;
  *   known — описи прочитанных файлов; failed — что прочитать не вышло; autoFirst — сначала автокопии
- * @returns {{next: object|null, left: number}} что прочитать следующим и сколько копий ещё не сверено
+ * @returns {{next: object|null, left: number, wait: boolean}} что прочитать следующим, сколько копий ещё не сверено
+ *   и надо ли дочитать что-то, прежде чем спрашивать про удаление отмеченных
  */
 export function decide({ folders, chats, auto = [], maybe = [], current = [], known, failed = new Set(), autoFirst = false }) {
     const open = new Set(current.filter(Boolean).map(name => same(fileSafe(name))));
@@ -412,13 +438,73 @@ export function decide({ folders, chats, auto = [], maybe = [], current = [], kn
     if (!left) countOwn(everything.filter(item => item.reason === 'own'), everything, known);
     needs.sort((a, b) => a.order - b.order);
     // Напоследок остальные копии: страховка обязана читаться, а внутри копии может быть подпись, кто её сделал.
-    const unread = folders.flatMap(folder => folder.items).find(item => !known.has(item.id) && !failed.has(item.id));
-    return { next: needs[0]?.file ?? unread ?? null, left };
+    const isUnread = item => !known.has(item.id) && !failed.has(item.id);
+    // Но сперва отмеченные: в вопросе об удалении их можно прочитать. И если такой истории нигде не нашлось,
+    // то и короткие чаты: целиком её в них нет, а часть сообщений быть может.
+    const lone = everything.filter(item => item.picked && !item.locked && item.reason === 'own');
+    const asked = needs[0]?.file ?? everything.find(item => item.picked && !item.locked && isUnread(item))
+        ?? (lone.length ? everything.find(item => (item.kind !== 'auto' || lone.some(other => other.kind === 'auto')) && isUnread(item)) : null);
+    const unread = folders.flatMap(folder => folder.items).find(isUnread);
+    return { next: asked ?? unread ?? null, left, wait: Boolean(asked) };
+}
+
+/** Файл из remaining, в котором есть вся история копии, и чем она там отличается. Сначала ищет без отличий. */
+export function coverOf(item, remaining, known, failed = new Set()) {
+    let cover = null;
+    for (const other of remaining) {
+        if (other.id === item.id || (item.kind !== 'auto' && other.kind === 'auto') || !known.has(other.id)) continue;
+        const found = check(item, other, known, failed);
+        if (!found.covered) continue;
+        if (!found.tail && !found.edited && !found.swipes) return { by: other, found };
+        cover ??= { by: other, found };
+    }
+    return cover;
 }
 
 /** Копии, чьей истории не останется больше нигде, если удалить всё отмеченное. */
-export function onlyHere(picked, remaining, known, failed = new Set()) {
-    return picked.filter(item => !remaining.some(other => (item.kind === 'auto' || other.kind !== 'auto') && known.has(other.id) && check(item, other, known, failed).covered));
+export const onlyHere = (picked, remaining, known, failed) => picked.filter(item => !coverOf(item, remaining, known, failed));
+
+const placesByKey = new WeakMap();
+
+/** Где в файле лежит сообщение: по дате, а при одинаковых датах — по дате и тексту. */
+function placesOf(about, weak) {
+    if (!placesByKey.has(about)) placesByKey.set(about, {});
+    const saved = placesByKey.get(about);
+    if (!saved[weak]) {
+        saved[weak] = new Map();
+        about.d.forEach((_, i) => {
+            const key = keyOf(about, i, weak);
+            if (saved[weak].has(key)) saved[weak].get(key).push(i);
+            else saved[weak].set(key, [i]);
+        });
+    }
+    return saved[weak];
+}
+
+/**
+ * Какие сообщения копии пропадут, если останутся только файлы remaining.
+ * @returns {{i: number, file: object|null, there: number[]|null}[]} i — номер сообщения; file — где лежит
+ *   то же сообщение с другим текстом, there — отпечатки его предложений там; null — такого сообщения нигде нет
+ */
+export function lostOf(item, remaining, known) {
+    const part = known.get(item.id);
+    const files = remaining.filter(other => other.id !== item.id && known.has(other.id) && (item.kind === 'auto' || other.kind !== 'auto'));
+    const lost = [];
+    part.d.forEach((_, i) => {
+        let near = null;
+        for (const file of files) {
+            const whole = known.get(file.id);
+            const weak = Boolean(part.weak || whole.weak);
+            for (const place of placesOf(whole, weak).get(keyOf(part, i, weak)) ?? []) {
+                if (textLoss(part, i, whole, place) < 2) return;
+                const there = new Set(whole.p[place]);
+                const missing = part.p[i].reduce((sum, sentence) => sum + (there.has(sentence) ? 0 : lengthOf(sentence)), 0);
+                if (!near || missing < near.missing) near = { file, there: whole.p[place], missing };
+            }
+        }
+        lost.push({ i, file: near?.file ?? null, there: near?.there ?? null });
+    });
+    return lost;
 }
 
 /** Порядок списка: new, old, heavy, light. */

@@ -1049,6 +1049,116 @@
     to { box-shadow: inset 0 0 0 2px transparent; }
 }
 
+/* ---------- Вопрос перед удалением: копии без замены ---------- */
+
+/* Слова на всю ширину, кнопки под ними: на узком экране они не жмутся в столбик. */
+.cc-lone-head {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 8px 10px;
+}
+
+.cc-lone-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    grid-column: 2;
+    gap: 8px;
+}
+
+.cc-lone-words b {
+    display: block;
+}
+
+.chat-cleaner-settings .cc-fold i {
+    transition-property: rotate;
+    transition-duration: 150ms;
+}
+
+.chat-cleaner-settings .cc-fold[aria-expanded="true"] i {
+    rotate: 180deg;
+}
+
+.cc-lone-list {
+    margin-top: 6px;
+    text-align: start;
+}
+
+/* Кнопка под словами, вровень с ними: рядом она сжимала бы их в столбик. */
+.cc-lone .cc-copy {
+    grid-template-columns: minmax(0, 1fr);
+}
+
+.cc-lone .cc-copy > .cc-fold {
+    justify-self: start;
+    margin-inline-start: 28px;
+    margin-top: 6px;
+}
+
+.cc-lone .cc-copy-main input {
+    margin: 0;
+}
+
+/* Сами сообщения: длинное прокручивается внутри, а не обрезается. */
+.cc-lone-texts {
+    grid-column: 1 / -1;
+    max-height: min(22em, 45vh);
+    margin: 4px 0 6px;
+    padding: 8px 10px;
+    border-radius: var(--cc-radius);
+    background-color: var(--SmartThemeBlurTintColor);
+    font-size: calc(var(--mainFontSize) * 0.9);
+    line-height: 1.5;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+@supports (color: rgb(from red r g b / 1)) {
+    /* Плотный фон темы, без красного оттенка строки: на нём выделенный текст читается и в бледных темах. */
+    .cc-lone-texts {
+        background-color: rgb(from var(--SmartThemeBlurTintColor) r g b / 1);
+    }
+}
+
+.cc-lone-list[hidden],
+.cc-lone-texts[hidden],
+.cc-lone-texts .cc-btn[hidden],
+.cc-ask .cc-note[hidden] {
+    display: none;
+}
+
+.cc-lone-hint,
+.cc-lone-text {
+    margin: 0;
+}
+
+.cc-lone-message {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--cc-line);
+}
+
+.cc-lone-message small {
+    font-size: calc(var(--mainFontSize) * 0.85);
+    font-weight: 600;
+}
+
+.cc-lone-text {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+/* Выделение держит черта, а не только фон: в бледных темах фон почти не виден. */
+.cc-lone-texts mark {
+    background-color: color-mix(in oklab, var(--cc-warn) 8%, transparent);
+    color: var(--cc-text);
+    text-decoration: underline 2px color-mix(in oklab, var(--cc-warn) 40%, var(--cc-text));
+    text-underline-offset: 3px;
+}
+
+.cc-lone-texts .cc-btn {
+    margin-top: 10px;
+}
+
 /* Кнопки всегда под рукой: список бывает на полсотни строк. */
 .cc-copies-bar {
     position: sticky;
@@ -1098,6 +1208,7 @@
 @media (prefers-reduced-motion: reduce) {
     .cc-spine,
     .cc-copy,
+    .chat-cleaner-settings .cc-fold i,
     .cc-folder-toggle > .fa-chevron-down {
         transition: none;
     }

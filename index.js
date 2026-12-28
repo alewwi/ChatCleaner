@@ -396,12 +396,18 @@ async function readChatFromDisk(ctx, chatId, character) {
 
 /** Все строки файла чата вместе с заголовком, или null, если прочитать не удалось. */
 async function readRowsFromDisk(ctx, chatId, character) {
-    const response = character
-        ? await postJson(ctx, '/api/chats/get', { ch_name: character.name, file_name: chatId, avatar_url: character.avatar })
-        : await postJson(ctx, '/api/chats/group/get', { id: chatId });
+    const response = await requestChat(ctx, chatId, character);
     if (!response.ok) return null;
     const data = await response.json();
     return Array.isArray(data) ? data : null;
+}
+
+/** Range просит сервер не сжимать ответ: на сжатие большого чата уходит больше времени, чем на саму передачу. */
+function requestChat(ctx, chatId, character) {
+    const [url, body] = character
+        ? ['/api/chats/get', { ch_name: character.name, file_name: chatId, avatar_url: character.avatar }]
+        : ['/api/chats/group/get', { id: chatId }];
+    return fetch(url, { method: 'POST', headers: { ...ctx.getRequestHeaders(), Range: 'bytes=0-' }, body: JSON.stringify(body) });
 }
 
 /** Имена чатов персонажа без .jsonl, или null, если список получить не удалось. simple: без чтения самих чатов. */
@@ -446,6 +452,16 @@ function takeSnapshot() {
 
 const snapshotHeader = ctx => ({ chat_metadata: { ...(ctx.chatMetadata ?? {}) }, user_name: 'unused', character_name: 'unused' });
 
+/** Тот же чат, но записанный чуть иначе (например, с пробелами): сверяем построчно. */
+function sameRows(text, lines) {
+    try {
+        const rows = JSON.parse(text);
+        return Array.isArray(rows) && rows.length === lines.length && rows.every((row, i) => JSON.stringify(row) === lines[i]);
+    } catch {
+        return false;
+    }
+}
+
 /** @returns {Promise<{where: string, downloaded: boolean}>} */
 async function makeBackup(ctx) {
     const settings = getSettings();
@@ -469,16 +485,16 @@ async function makeBackup(ctx) {
 
     const name = await freeBackupName(ctx, character, base);
     // Тело собираем из готовых строк: повторный разбор 50 МБ JSON только тратил бы время.
+    const chat = `[${lines.join(',')}]`;
     const body = `{"ch_name":${JSON.stringify(character.name)},"file_name":${JSON.stringify(name)},`
-        + `"avatar_url":${JSON.stringify(character.avatar)},"force":true,"chat":[${lines.join(',')}]}`;
+        + `"avatar_url":${JSON.stringify(character.avatar)},"force":true,"chat":${chat}}`;
     const saved = await postJson(ctx, '/api/chats/save', body);
     if (!saved.ok) throw new Error(`не удалось сохранить бэкап (${saved.status})`);
-    // Ответу сервера не верим на слово: перечитываем копию и сверяем построчно.
-    const rows = await readRowsFromDisk(ctx, name, character);
-    if (!rows) throw new Error(`копию «${name}» не получилось перечитать для проверки`);
-    if (rows.length !== lines.length || rows.some((row, i) => JSON.stringify(row) !== lines[i])) {
-        throw new Error(`копия «${name}» записалась с ошибкой, её можно удалить`);
-    }
+    // Ответу сервера не верим на слово: перечитываем копию и сверяем с чатом до последней буквы.
+    const response = await requestChat(ctx, name, character);
+    if (!response.ok) throw new Error(`копию «${name}» не получилось перечитать для проверки`);
+    const written = await response.text();
+    if (written !== chat && !sameRows(written, lines)) throw new Error(`копия «${name}» записалась с ошибкой, её можно удалить`);
     // Копия, которой нет в списке чатов, бесполезна: её не открыть.
     const names = await characterChatNames(ctx, character);
     if (names && !names.some(other => other.normalize() === name.normalize())) throw new Error(`копии «${name}» нет в списке чатов`);
@@ -548,9 +564,10 @@ function checkReady(ctx) {
  * Что изменит очистка вместе с данными SP Imagen. Открытый чат не меняется: cleanChat кладёт новые сообщения
  * в копию списка, а сами сообщения не правит. Вес в байтах — как у файла чата: со строкой-заголовком и переносами.
  */
-function previewCleaning(ctx, settings) {
+function previewCleaning(ctx, settings, work = withNames(settings, ctx), remember = null) {
     const cleaned = [...ctx.chat];
-    const stats = cleanChat(cleaned, withNames(settings, ctx), { apply: true });
+    const stats = cleanChat(cleaned, work, { apply: true, remember });
+    stats.cleaned = cleaned;
     const rest = new Blob([JSON.stringify(snapshotHeader(ctx))]).size + ctx.chat.length;
     stats.bytesBefore += rest;
     stats.bytesAfter += rest;
@@ -596,15 +613,49 @@ function withNames(settings, ctx) {
  */
 const TOKEN_BATCH = 8;
 
-async function recountTokens(ctx, indexes) {
+const countedText = message => (message.extra.reasoning || '') + (message.mes || '');
+
+/**
+ * Считает токены заранее, пока игрок читает отчёт и пишется копия: на длинном чате это самая долгая часть очистки.
+ * Возвращает готовые числа по тексту и stop() — на случай отмены. Не посчиталось — потом посчитает recountTokens.
+ */
+function countTokensAhead(ctx, cleaned, indexes) {
+    const ready = new Map();
+    let stopped = false;
+    if (typeof ctx.getTokenCountAsync === 'function') {
+        const texts = [...new Set(indexes.map(i => cleaned[i])
+            .filter(message => message?.extra && message.extra.token_count !== undefined).map(countedText))];
+        void (async () => {
+            for (let start = 0; start < texts.length && !stopped; start += TOKEN_BATCH) {
+                await Promise.all(texts.slice(start, start + TOKEN_BATCH).map(async text => {
+                    try {
+                        ready.set(text, await ctx.getTokenCountAsync(text, 0));
+                    } catch (error) {
+                        console.warn('[ChatCleaner] token count ahead failed', error);
+                    }
+                }));
+            }
+        })();
+    }
+    return { ready, stop: () => { stopped = true; } };
+}
+
+async function recountTokens(ctx, indexes, ready = new Map()) {
     if (!indexes?.length || typeof ctx.getTokenCountAsync !== 'function') return;
-    const targets = indexes.filter(i => ctx.chat[i]?.extra && ctx.chat[i].extra.token_count !== undefined);
+    const targets = indexes.filter(i => {
+        const extra = ctx.chat[i]?.extra;
+        if (!extra || extra.token_count === undefined) return false;
+        const count = ready.get(countedText(ctx.chat[i]));
+        if (count === undefined) return true;
+        extra.token_count = count;
+        return false;
+    });
     if (!targets.length) return;
     const notice = targets.length > 20 ? toastr.info(`Пересчитываю токены: ${targets.length} сообщ.`, TITLE, { timeOut: 0 }) : null;
     const recount = async i => {
         const message = ctx.chat[i];
         try {
-            message.extra.token_count = await ctx.getTokenCountAsync((message.extra.reasoning || '') + (message.mes || ''), 0);
+            message.extra.token_count = await ctx.getTokenCountAsync(countedText(message), 0);
         } catch (error) {
             // Без числа SillyTavern просто не покажет счётчик — это лучше, чем старая цифра.
             console.warn('[ChatCleaner] token recount failed', i, error);
@@ -647,8 +698,12 @@ async function runCleaning() {
     busy = true;
     let applied = false;
     let loaderShown = false;
+    let tokens = null;
     try {
-        const preview = previewCleaning(ctx, settings);
+        // Настройки для отчёта и для самой очистки одни и те же, поэтому вычищенные тексты берём готовыми.
+        const work = JSON.parse(JSON.stringify(withNames(settings, ctx)));
+        const memory = {};
+        const preview = previewCleaning(ctx, settings, work, memory);
         if (!preview.touched && !preview.spare) {
             toastr.info(preview.spareFailed
                 ? 'Чистить нечего, а свои данные SP Imagen взвесить не смог.'
@@ -671,6 +726,7 @@ async function runCleaning() {
                 ? [{ id: 'chat_cleaner_do_backup', label: 'Сделать бэкап перед очисткой', type: 'checkbox', defaultState: true }]
                 : null,
         });
+        tokens = countTokensAhead(ctx, preview.cleaned, preview.changed);
         // Галочку сняли — копии не будет, и её вес больше ни к чему.
         $(popup.dlg).find('#chat_cleaner_do_backup').on('change', e => {
             $(popup.dlg).find('#chat_cleaner_copy_note').prop('hidden', !e.target.checked);
@@ -720,13 +776,15 @@ async function runCleaning() {
             loaderShown = true;
         }
         // Мегабайты уже посчитаны для окна подтверждения: второй подсчёт только задержал бы очистку.
-        const stats = cleanChat(ctx.chat, withNames(settings, ctx), { apply: true, measure: false });
+        const stats = cleanChat(ctx.chat, work, { apply: true, measure: false, recall: memory });
         applied = true;
         // После чистки свайпов, как в предпросмотре. Копия к этому моменту уже записана.
         const withSpare = preview.spare > 0;
         if (withSpare) trimSpare(ctx.chat);
         const cleaned = [...ctx.chat];
-        await recountTokens(ctx, stats.changed);
+        // Дальше считаем только то, что не успели: два счёта сразу мешали бы друг другу.
+        tokens.stop();
+        await recountTokens(ctx, stats.changed, tokens.ready);
         assertSameChat();
         const persisted = await saveAndVerify(ctx, chatId, cleaned, withSpare);
         if (!persisted) {
@@ -751,6 +809,7 @@ async function runCleaning() {
             await ctx.reloadCurrentChat().catch(e => console.error('[ChatCleaner] reload failed', e));
         }
     } finally {
+        tokens?.stop();
         if (loaderShown) {
             try {
                 await ctx.hideLoader();

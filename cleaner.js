@@ -697,8 +697,9 @@ export function cleanText(text, cfg, stats) {
 function cleanTextOnce(text, cfg, stats, memo) {
     if (!memo || typeof text !== 'string' || !text) return cleanText(text, cfg, stats);
     if (memo.has(text)) return memo.get(text);
-    const cleaned = cleanText(text, cfg, stats);
+    const cleaned = cfg.recall?.get(text) ?? cleanText(text, cfg, stats);
     memo.set(text, cleaned);
+    cfg.remember?.set(text, cleaned);
     return cleaned;
 }
 
@@ -800,14 +801,17 @@ function cleanMessageText(msg, cfg, stats) {
     return changed ? next : msg;
 }
 
-function utf8Length(str) {
+const encoder = new TextEncoder();
+let scratch = null;
+
+/** Вес строки в UTF-8. Кодирует в один и тот же буфер: так вдвое быстрее, чем считать по буквам. */
+export function utf8Length(str) {
+    scratch ??= new Uint8Array(1 << 18);
     let bytes = 0;
-    for (let i = 0; i < str.length; i++) {
-        const c = str.charCodeAt(i);
-        if (c < 0x80) bytes += 1;
-        else if (c < 0x800) bytes += 2;
-        else if (c >= 0xD800 && c <= 0xDBFF) { bytes += 4; i++; }
-        else bytes += 3;
+    for (let at = 0; at < str.length;) {
+        const { read, written } = encoder.encodeInto(at ? str.slice(at) : str, scratch);
+        at += read;
+        bytes += written;
     }
     return bytes;
 }
@@ -817,8 +821,10 @@ function utf8Length(str) {
  * apply=false — только подсчёт, чат не меняется.
  * measure=false — без подсчёта мегабайт (bytesBefore/After остаются нулями): на длинном чате
  * это заметная доля времени, а при самой очистке цифры уже есть из предпросмотра.
+ * remember — пустой объект, куда сложить очищенные тексты; recall — такой же объект с прошлого прохода
+ * с теми же настройками: знакомый текст второй раз не чистится, но и в счётчики блоков не попадает.
  */
-export function cleanChat(chat, settings, { apply = false, measure = true } = {}) {
+export function cleanChat(chat, settings, { apply = false, measure = true, remember = null, recall = null } = {}) {
     const cfg = compileSettings(settings);
     const keepFrom = Math.max(0, chat.length - cfg.keepLast);
     const spacesKeepFrom = Math.max(0, chat.length - cfg.spacesKeepLast);
@@ -828,9 +834,15 @@ export function cleanChat(chat, settings, { apply = false, measure = true } = {}
     // У блоков и у пробелов своя граница нетронутых сообщений, поэтому три набора работ:
     // и то и другое, только блоки и только пробелы.
     const blockWork = cfg.rules.length > 0 || cfg.stripHtml;
-    const both = cfg;
-    const blocksOnly = { ...cfg, collapseSpaces: false };
-    const spacesOnly = { ...cfg, rules: [], stripHtml: false };
+    // Один и тот же текст в разных наборах чистится по-разному, поэтому и память у каждого своя.
+    const withMemory = (name, work) => ({
+        ...work,
+        remember: remember ? (remember[name] ??= new Map()) : null,
+        recall: recall?.[name] ?? null,
+    });
+    const both = withMemory('both', cfg);
+    const blocksOnly = withMemory('blocks', { ...cfg, collapseSpaces: false });
+    const spacesOnly = withMemory('spaces', { ...cfg, rules: [], stripHtml: false });
     const pickWork = i => {
         const blocks = blockWork && i < keepFrom;
         const spaces = cfg.collapseSpaces && i < spacesKeepFrom;

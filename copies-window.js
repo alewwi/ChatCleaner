@@ -1,6 +1,8 @@
 // Окно «Копии чатов»: показывает копии выбранного персонажа и удаляет отмеченные.
 import { fileSafe } from './cleaner.js';
-import { chatLabel, compareBy, dayText, decide, findAuto, makeFolders, onlyHere, sortChats, timeOf } from './copies.js';
+import { chatLabel, compareBy, coverOf, decide, findAuto, lostOf, makeFolders, onlyHere, sortChats } from './copies.js';
+import { askRemoval } from './copies-ask.js';
+import { button, dateOf, icon, make, titleOf, total, weight } from './copies-parts.js';
 import { openMemory, openReader, sameFile } from './copies-reader.js';
 
 const SHOW = { all: ['Все', 'fa-layer-group'], copy: ['Копии', 'fa-copy'], auto: ['Бэкапы Таверны', 'fa-clock-rotate-left'] };
@@ -13,34 +15,8 @@ const VIEW_KEY = 'ChatCleaner.copiesView';
 /** Дольше этого списку не верим: перед удалением он читается заново. */
 const FRESH_MS = 60 * 1000;
 
-const weight = bytes => {
-    if (!bytes) return '0 КБ';
-    if (bytes < 1048576) return `${Math.max(1, Math.round(bytes / 1024))} КБ`;
-    return bytes < 1073741824 ? `${(bytes / 1048576).toFixed(1)} МБ` : `${(bytes / 1073741824).toFixed(2)} ГБ`;
-};
-const total = items => items.reduce((sum, item) => sum + item.bytes, 0);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
-
-/** «от 23 октября (1)» — для названия строки и для ссылок на неё из соседних. */
-function dateOf(item) {
-    if (item.kind === 'maybe') return `«${item.name}»`;
-    const date = new Date(timeOf(item));
-    if (item.kind === 'auto') return `от ${dayText(date)}, ${date.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}`;
-    return `от ${dayText(date)}${item.number ? ` (${item.number})` : ''}`;
-}
-
-const make = (tag, className = '', text = '') => {
-    const node = document.createElement(tag);
-    if (className) node.className = className;
-    if (text) node.textContent = text;
-    return node;
-};
-const icon = name => {
-    const node = make('i', `fa-solid ${name}`);
-    node.setAttribute('aria-hidden', 'true');
-    return node;
-};
 
 /** Вид окна запоминается в этом браузере. */
 function readView() {
@@ -87,9 +63,11 @@ export async function openCopies({ title, plural, postJson, lock, settings }) {
     let working = false;
     let asking = false;     // на экране вопрос об удалении: галочки под ним меняться не должны
     let pumping = false;
+    let finishing = false;  // «Удалить» нажали во время сверки: вопрос откроется, когда она закончится
     let listed = false;     // список чатов свежий, а не с прошлого раза
     let autoListed = false; // то же про бэкапы Таверны
     let left = 0;
+    let unsettled = false;  // до вопроса об удалении надо ещё что-то дочитать
     let listedAt = 0;
     const gone = new Set(); // id удалённых: в списке, который собирался до удаления, они ещё есть
     const sure = new Set(); // id файлов, прочитанных или сверенных только что, а не взятых из памяти
@@ -133,14 +111,6 @@ export async function openCopies({ title, plural, postJson, lock, settings }) {
         if (items.length) reveal(items[doubtAt++ % items.length]);
     }));
     root.append(make('h3', '', `Копии чатов: ${character.name}`), shelf, sum, progress, doubt, controls, list, bar);
-
-    function button(iconName, text, onClick) {
-        const node = make('button', 'menu_button cc-btn');
-        node.type = 'button';
-        node.append(icon(iconName), make('span', '', text));
-        node.addEventListener('click', onClick);
-        return node;
-    }
 
     /** Переключатель из нескольких вариантов, как в настройках бэкапа. */
     function segment(caption, key, options) {
@@ -213,7 +183,7 @@ export async function openCopies({ title, plural, postJson, lock, settings }) {
     function placeOf(item, other = item.by) {
         if (other.kind === 'chat') {
             // В списке без папок этот чат и так назван в веточке под строкой.
-            const named = folderOf(item)?.chats.includes(other) || (item.branch && !folderOf(item));
+            const named = folderOf(item)?.chats.includes(other) || (item.branch && !folderOf(item) && item.by === other);
             return named ? 'в самом чате' : `в чате ${labelOf(other)}`;
         }
         return `${other.kind === 'auto' ? 'в бэкапе' : 'в копии'} ${dateOf(other)}`;
@@ -280,7 +250,7 @@ export async function openCopies({ title, plural, postJson, lock, settings }) {
         box.disabled = item.locked;
         box.addEventListener('change', () => { setPicked(item, box.checked); replan(); });
         const words = make('span', 'cc-copy-words');
-        words.append(make('span', 'cc-copy-date', item.kind === 'maybe' ? item.name : `${item.kind === 'auto' ? 'Бэкап' : 'Копия'} ${dateOf(item)}`));
+        words.append(make('span', 'cc-copy-date', titleOf(item)));
         const about = make('small');
         const why = make('small', 'cc-copy-why');
         words.append(about, why);
@@ -482,7 +452,7 @@ export async function openCopies({ title, plural, postJson, lock, settings }) {
         doubt.hidden = !doubts || working;
         doubtWords.textContent = `Посмотрите сами на всякий случай: ${count(doubts)}. Расширение не уверено, что они лишние, и само их не отмечает.`;
         // Пока список не свежий, удалять рано: копию могли открыть и играть в ней на другом устройстве.
-        remove.disabled = working || !canRemove(picked);
+        remove.disabled = working || finishing || !canRemove(picked);
         list.inert = controls.inert = shelf.inert = working;
 
         const all = allItems().length;
@@ -490,7 +460,8 @@ export async function openCopies({ title, plural, postJson, lock, settings }) {
         if (!listed) {
             text = allItems().some(item => item.pending) ? 'Читаю чаты. Копии уже видны, их вес появится чуть позже…' : 'Проверяю, не изменилось ли что-то с прошлого раза…';
         }
-        else if (left) text = `Сверяю копии: ${all - left} из ${all}. Галочки появляются по ходу.`;
+        else if (left) text = `Сверяю копии: ${all - left} из ${all}. ${finishing ? 'Закончу и спрошу про удаление.' : 'Галочки появляются по ходу.'}`;
+        else if (finishing) text = 'Дочитываю файлы и спрошу про удаление.';
         else if (!autoListed) text = 'Ищу бэкапы Таверны…';
         progress.hidden = !text || working || Boolean(trouble);
         progress.replaceChildren(icon('fa-hourglass-half'), make('span', '', text));
@@ -563,10 +534,12 @@ export async function openCopies({ title, plural, postJson, lock, settings }) {
         if (!listed && [...state.chats, ...allItems()].some(item => item.pending)) {
             for (const item of allItems()) Object.assign(item, { advised: false, picked: item.picked ?? false, reason: item.reason === 'shared' ? 'shared' : 'waiting' });
             left = 0;
+            unsettled = false;
             return null;
         }
         const step = decide({ ...state, autoFirst: view.show === 'auto' });
         left = step.left;
+        unsettled = step.wait;
         for (const item of allItems()) {
             if (item.locked) item.picked = false;
             else if (!item.touched) item.picked = item.advised;
@@ -696,11 +669,19 @@ export async function openCopies({ title, plural, postJson, lock, settings }) {
     /** Что отмечено и почему: по этой строке видно, изменилось ли что-то важное. */
     const wanted = () => shown().filter(item => item.picked).map(item => `${item.id}|${item.messages}|${item.lastDate}|${item.advised}`).sort().join('\n');
 
+    /** Файлы, которые останутся без этих копий. По id: пока открыт вопрос, список мог собраться заново. */
+    function stayingWithout(chosen) {
+        const ids = new Set([...chosen].map(item => item.id));
+        return [...state.chats, ...allItems()].filter(item => !ids.has(item.id));
+    }
+
     /** Сверяет по отпечатку отмеченные копии и файлы, на которые они опираются: описи из памяти могли устареть. */
     async function makeSure() {
         while (!closed) {
             plan();
-            const files = new Set(shown().filter(item => item.picked).flatMap(item => (item.by ? [item, item.by] : [item])));
+            const picked = shown().filter(item => item.picked);
+            const rest = stayingWithout(picked);
+            const files = new Set(picked.flatMap(item => [item, item.by, coverOf(item, rest, state.known, state.failed)?.by].filter(Boolean)));
             // Бэкапы Таверна после записи не меняет.
             const doubts = [...files].filter(item => item.kind !== 'auto' && state.known.has(item.id) && !sure.has(item.id));
             if (!doubts.length) return;
@@ -746,29 +727,68 @@ export async function openCopies({ title, plural, postJson, lock, settings }) {
     }
 
     async function removePicked() {
+        if (working || finishing || !canRemove(shown().filter(item => item.picked))) return;
+        // Пока идёт сверка, галочки ещё меняются. Дожидаемся её, чтобы в вопросе было всё как есть.
+        finishing = true;
+        sync();
+        while (pumping && unsettled && !closed) await sleep(100);
+        finishing = false;
+        if (closed) return;
+        sync();
         if (working || !canRemove(shown().filter(item => item.picked))) return;
         const before = wanted();
         if (!await recheck(before)) return;
         const picked = shown().filter(item => item.picked);
-        const asked = wanted();
-        const stay = [...state.chats, ...allItems().filter(item => !picked.includes(item))];
-        const risky = onlyHere(picked, stay, state.known, state.failed).length;
-        const ask = make('div', 'cc-report cc-ask');
-        ask.append(make('h3', '', `Удалить ${countToDelete(picked.length)}, ${weight(total(picked))}?`));
-        const note = (tone, iconName, text) => {
-            const node = make('p', `cc-note ${tone}`);
-            node.append(icon(iconName), make('span', '', text));
-            return node;
-        };
-        ask.append(note('cc-tone-danger', 'fa-triangle-exclamation', 'Корзины у Таверны нет: удалённые копии вернуть не получится.'));
-        if (risky) ask.append(note('cc-tone-warn', 'fa-circle-info', `Без замены ${count(risky)}: такой истории в остальных файлах не нашлось, или сверка до неё ещё не дошла. Проверьте, точно ли она не нужна.`));
+        const alone = chosen => onlyHere(chosen, stayingWithout(chosen), state.known, state.failed);
+        const lossOf = (item, chosen) => (state.known.has(item.id) ? lostOf(item, stayingWithout([...chosen, item]), state.known) : null);
         asking = true;
-        const answer = await ctx.callGenericPopup(ask, ctx.POPUP_TYPE.CONFIRM, '', { okButton: 'Удалить', cancelButton: 'Отмена' }).finally(() => { asking = false; });
-        if (answer !== ctx.POPUP_RESULT.AFFIRMATIVE || closed || working) return;
+        const { yes, chosen, agreed } = await askRemoval({
+            ctx,
+            plural,
+            picked,
+            onlyHere: alone,
+            lossOf,
+            placeOf,
+            coverWords: (item, chosen) => {
+                const cover = coverOf(item, stayingWithout(chosen), state.known, state.failed);
+                return cover ? `${placeOf(item, cover.by)}${differenceOf({ ...cover, bytes: item.bytes })}` : '';
+            },
+            sizeOf: item => state.known.get(item.id)?.d.length,
+            unreadOf: item => (state.failed.has(item.id) ? 'Файл не прочитался, сверить не получилось' : 'Сверка до этой копии ещё не дошла'),
+            broken: () => stayingWithout(picked).filter(item => state.failed.has(item.id)).length,
+            whereOf: item => `${countMessages(item.messages)}. ${branchOf(item)[1]}`,
+            readTexts: (item, texts) => reader.read({ ...requestOf(item), texts: texts.map(({ i, there }) => ({ i, there })) }),
+        }).finally(() => { asking = false; });
+        if (closed || working) return;
+        // Снятое в вопросе остаётся снятым и в списке, даже если нажали «Отмена»: копию решили не трогать.
+        const spared = picked.filter(item => !chosen.has(item));
+        if (spared.length) {
+            for (const item of spared) setPicked(item, false);
+            plan();
+            sync();
+        }
+        if (!yes) return void pump();
+        const ids = new Set([...chosen].map(item => item.id));
+        // Оставленная копия могла поменять подсказки соседних. То, на что игрок уже согласился, остаётся отмеченным.
+        const dropped = allItems().filter(item => ids.has(item.id) && !item.picked);
+        if (dropped.length) {
+            for (const item of dropped) setPicked(item, true);
+            plan();
+        }
         // Вопрос мог провисеть на экране долго: сверяемся ещё раз.
-        if (!await recheck(asked)) return;
-        const ids = new Set(picked.map(item => item.id));
-        if (!await lock(() => removeFiles(allItems().filter(item => ids.has(item.id) && item.picked)))) toastr.warning('Сейчас идёт очистка чата. Дождитесь её конца.', title);
+        if (!await recheck(wanted())) return;
+        // Удаляется ровно то, что было в вопросе. Если за это время у какой-то копии пропала замена, спрашиваем заново.
+        const going = allItems().filter(item => ids.has(item.id) && !item.locked);
+        // Согласие касается только тех сообщений, про которые было сказано: потерь стало больше — это уже другой вопрос.
+        const isNew = item => {
+            const lost = agreed.get(item.id);
+            return !lost || (lossOf(item, going) ?? []).some(({ i }) => !lost.has(i));
+        };
+        if (alone(going).some(isNew)) {
+            toastr.warning('Пока окно было открыто, другие файлы изменились, и пропало бы больше, чем было сказано. Поэтому ничего не удалено. Нажмите «Удалить» ещё раз.', title, { timeOut: 10000 });
+            return;
+        }
+        if (!await lock(() => removeFiles(going))) toastr.warning('Сейчас идёт очистка чата. Дождитесь её конца.', title);
     }
 
     async function removeFiles(picked) {
