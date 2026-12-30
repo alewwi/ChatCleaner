@@ -1,4 +1,4 @@
-import { backupName, cleanChat, compileSettings, DEFAULT_SETTINGS, freeName, parseMarker } from './cleaner.js';
+import { backupName, cleanChat, compileSettings, DEFAULT_SETTINGS, freeName, isEmpty, parseMarker } from './cleaner.js';
 import { openCopies } from './copies-window.js';
 import { MARK } from './copies-reader.js';
 import { hasSpImagen, isSpImagenWorking, spareBytes, trimSpare } from './sp-imagen.js';
@@ -349,6 +349,10 @@ function renderReport(stats, title, extraHtml = '', className = '') {
     if (stats.spareFailed) {
         notes.push(note('cc-tone-warn', 'fa-circle-info', 'SP Imagen не смог взвесить свои данные, поэтому они останутся как есть.'));
     }
+    // Мелочь не стоит внимания: предупреждаем от мегабайта.
+    if (any && stats.bytesReturn >= 1048576) {
+        notes.push(note('cc-tone-warn', 'fa-circle-info', `Старые ответы здесь уже чистила прежняя версия. Если пролистать чат до начала, Таверна один раз допишет им данные, и он будет весить до ${mb(stats.bytesAfter + stats.bytesReturn)}. Тогда почистите ещё раз, и дальше вес будет держаться.`));
+    }
     if (stats.protectedSkipped) {
         notes.push(note('cc-tone-warn', 'fa-shield-halved', `В ${num(stats.protectedSkipped)} сообщ. очистка задела бы защищённый блок, поэтому они оставлены как есть.`));
     }
@@ -599,11 +603,9 @@ async function analyze() {
  * В имени бывает настоящий двойной пробел, а некоторые расширения ищут персонажа по точному имени.
  */
 function withNames(settings, ctx) {
-    // Сколько последних сообщений SillyTavern показывает: им он сам достраивает копии свайпов.
-    const shownLast = Number(ctx.powerUserSettings?.chat_truncation) || 0;
-    if (!settings.keepNames) return { ...settings, shownLast };
+    if (!settings.keepNames) return { ...settings };
     const names = [ctx.name1, ctx.name2, ...(ctx.characters ?? []).map(character => character?.name)];
-    return { ...settings, shownLast, keepPhrases: names.filter(name => typeof name === 'string') };
+    return { ...settings, keepPhrases: names.filter(name => typeof name === 'string') };
 }
 
 /**
@@ -677,10 +679,11 @@ async function recountTokens(ctx, indexes, ready = new Map()) {
 class Abort extends Error {}
 
 /**
- * То, что меняет очистка: текст, число свайпов и копия текста для показа.
- * swipe_info не берём: SillyTavern сам достраивает его при загрузке.
+ * То, что меняет очистка: текст, число свайпов, копия текста для показа и то, какие снимки в swipe_info пустые.
+ * Без последнего не заметить, что запись не прошла: у многих сообщений очистка опустошает только снимок.
  */
-const fingerprint = msg => JSON.stringify([msg?.mes, msg?.swipes?.length ?? 0, msg?.extra?.display_text ?? '']);
+const fingerprint = msg => JSON.stringify([msg?.mes, msg?.swipes?.length ?? 0, msg?.extra?.display_text ?? '',
+    Array.isArray(msg?.swipe_info) ? Array.from(msg.swipe_info, info => isEmpty(info?.extra)) : 0]);
 
 async function runCleaning() {
     if (busy) return;

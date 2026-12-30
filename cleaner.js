@@ -605,9 +605,6 @@ export function compileSettings(settings) {
         spacesKeepLast: count(s.spacesKeepLast),
         cleanSwipes: Boolean(s.cleanSwipes),
         dropSwipeCopies: Boolean(s.dropSwipeCopies),
-        // Сколько последних сообщений SillyTavern показывает на экране. Показанным он сам заново
-        // достраивает копии свайпов, поэтому убирать их там бесполезно. 0 или пусто — показан весь чат.
-        shownLast: count(s.shownLast) || Infinity,
         stripHtml: Boolean(s.stripHtml),
         collapseSpaces: Boolean(s.collapseSpaces),
         keepPhrases: keepPhrasesRegex(s.keepPhrases),
@@ -746,26 +743,46 @@ function pruneSwipes(msg, stats) {
     return next;
 }
 
+/** Пустой extra ничего не весит. Поля со значением undefined в файл чата не попадают. */
+export const isEmpty = extra => !extra || typeof extra !== 'object' || Object.values(extra).every(value => value === undefined);
+
 /**
- * Убирает копии у старого ответа с одним свайпом. У такого ответа swipes[0] — тот же текст, что mes,
- * а swipe_info[0] — снимок его extra. Листать свайпы можно только у последнего сообщения, так что
- * копии никто не читает. Понадобится сообщение снова (показ, правка, стало последним) — SillyTavern
- * сам соберёт их из текущих данных (ensureSwipes и syncMesToSwipe). swipe_id остаётся: по нему
- * SillyTavern при правке достраивает свайпы.
- * HUD узнаёт ход по дате swipe_info[0], а без неё — по send_date. Поэтому копию убираем, только
- * если эти даты совпадают: иначе ход сменил бы своё имя.
+ * Убирает лишнюю копию у старого ответа с одним свайпом. У такого ответа swipes[0] — тот же текст, что mes,
+ * а swipe_info[0] — снимок его extra. Листать свайпы можно только у последнего сообщения, и перед этим
+ * SillyTavern сам переписывает снимок из сообщения (syncMesToSwipe), так что старый никто не читает.
+ *
+ * Снимок опустошаем, а копию текста и дату оставляем. Если убрать swipes, swipe_info или swipe_id совсем,
+ * SillyTavern при показе сообщения соберёт их заново вместе с полным снимком extra (ensureSwipes и syncMesToSwipe),
+ * и вес вернётся от одной прокрутки вверх. А к пустому снимку он ничего не дописывает: такой же он делает и сам.
+ * По дате swipe_info[0] HUD узнаёт ход, поэтому её не меняем.
+ * Если какое-то расширение хранит в снимке поле, которого нет в самом сообщении, это уже не копия: не трогаем.
+ * Кроме display_text: в снимке без сообщения это старый текст для показа, на экран он не попадает.
  */
 function dropSwipeCopies(msg, stats) {
-    if (msg.is_user || !Array.isArray(msg.swipes) || msg.swipes.length !== 1 || msg.swipes[0] !== msg.mes) return msg;
-    if ((msg.swipe_id ?? 0) !== 0) return msg;
-    if (msg.swipe_info !== undefined) {
-        if (!Array.isArray(msg.swipe_info) || msg.swipe_info.length !== 1) return msg;
-        const date = msg.swipe_info[0]?.send_date;
-        if (date !== undefined && date !== null && String(date) !== String(msg.send_date)) return msg;
-    }
-    const { swipes, swipe_info, ...rest } = msg;
+    if (msg.is_user || typeof msg.mes !== 'string') return msg;
+    if (!Array.isArray(msg.swipes) || msg.swipes.length !== 1 || msg.swipes[0] !== msg.mes) return msg;
+    if ((msg.swipe_id ?? 0) !== 0 || !Array.isArray(msg.swipe_info) || msg.swipe_info.length !== 1) return msg;
+    const info = msg.swipe_info[0];
+    if (!info || typeof info !== 'object' || isEmpty(info.extra)) return msg;
+    if (Object.keys(info.extra).some(key => key !== 'display_text' && info.extra[key] !== undefined && msg.extra?.[key] === undefined)) return msg;
     stats.swipeCopies++;
-    return rest;
+    return { ...msg, swipe_id: 0, swipe_info: [{ ...info, extra: {} }] };
+}
+
+/**
+ * Старому ответу без копий (их целиком убирали версии 1.5.0–1.8.0) заранее ставит лёгкие: текст и пустой снимок.
+ * Иначе при первом же показе SillyTavern допишет тяжёлые. То же, если нет swipe_id, а снимок уже пустой.
+ * Возвращает null, если дописывать нечего.
+ */
+function withLightCopy(msg) {
+    if (!msg || typeof msg !== 'object' || msg.is_user || msg.extra?.isSmallSys || typeof msg.mes !== 'string') return null;
+    const { swipes, swipe_info } = msg;
+    if ((msg.swipe_id ?? 0) !== 0) return null;
+    if (swipes && !(Array.isArray(swipes) && swipes.length === 1 && swipes[0] === msg.mes)) return null;
+    if (swipes && typeof msg.swipe_id !== 'number' && swipe_info?.length === 1 && swipe_info[0] && isEmpty(swipe_info[0].extra)) return { ...msg, swipe_id: 0 };
+    if (swipe_info && !(Array.isArray(swipe_info) && !swipe_info.some(Boolean))) return null;
+    const { send_date, gen_started, gen_finished } = msg;
+    return { ...msg, swipe_id: 0, swipes: [msg.mes], swipe_info: [{ send_date, gen_started, gen_finished, extra: {} }] };
 }
 
 function cleanMessageText(msg, cfg, stats) {
@@ -829,8 +846,8 @@ export function cleanChat(chat, settings, { apply = false, measure = true, remem
     const keepFrom = Math.max(0, chat.length - cfg.keepLast);
     const spacesKeepFrom = Math.max(0, chat.length - cfg.spacesKeepLast);
     const lastIndex = chat.length - 1;
-    // Копии свайпов: не у последних нетронутых и не у тех, что на экране.
-    const copiesKeepFrom = Math.max(0, chat.length - Math.max(cfg.keepLast, cfg.shownLast));
+    // Каким ответам ещё нужны лёгкие копии: [номер, с копией, без неё].
+    const bare = [];
     // У блоков и у пробелов своя граница нетронутых сообщений, поэтому три набора работ:
     // и то и другое, только блоки и только пробелы.
     const blockWork = cfg.rules.length > 0 || cfg.stripHtml;
@@ -864,6 +881,8 @@ export function cleanChat(chat, settings, { apply = false, measure = true, remem
         swipeCopies: 0,
         bytesBefore: 0,
         bytesAfter: 0,
+        // На сколько чат потяжелеет, если его пролистать: столько SillyTavern допишет ответам совсем без копий.
+        bytesReturn: 0,
         conflicts: cfg.conflicts,
     };
     for (let i = 0; i < chat.length; i++) {
@@ -875,7 +894,7 @@ export function cleanChat(chat, settings, { apply = false, measure = true, remem
         const work = pickWork(i);
         if (work) next = cleanMessageText(next, work, stats);
         // После чистки текста: копия в swipes должна совпасть с уже очищенным mes.
-        if (cfg.dropSwipeCopies && i < copiesKeepFrom && i < lastIndex) next = dropSwipeCopies(next, stats);
+        if (cfg.dropSwipeCopies && i < keepFrom && i < lastIndex) next = dropSwipeCopies(next, stats);
         if (measure) {
             const before = utf8Length(JSON.stringify(msg));
             stats.bytesBefore += before;
@@ -886,6 +905,21 @@ export function cleanChat(chat, settings, { apply = false, measure = true, remem
             stats.changed.push(i);
             if (apply) chat[i] = next;
         }
+        if (cfg.dropSwipeCopies && i < keepFrom && i < lastIndex) {
+            const light = withLightCopy(next);
+            if (light) bare.push([i, light, next]);
+        }
     }
+    // Лёгкие копии ставим, только если освободилось больше, чем они займут: чат от очистки тяжелее не становится.
+    // Решает проход с подсчётом мегабайт, а очистка без подсчёта берёт его решение из recall.
+    let lightCopies = Boolean(recall?.lightCopies);
+    if (measure) {
+        const added = bare.reduce((sum, [, light, was]) => sum + utf8Length(JSON.stringify(light)) - utf8Length(JSON.stringify(was)), 0);
+        lightCopies = bare.length > 0 && added < stats.bytesBefore - stats.bytesAfter;
+        if (lightCopies) stats.bytesAfter += added;
+        else stats.bytesReturn = added + bare.reduce((sum, [, , was]) => sum + (isEmpty(was.extra) ? 0 : utf8Length(JSON.stringify(was.extra))), 0);
+    }
+    if (remember) remember.lightCopies = lightCopies;
+    if (apply && lightCopies) for (const [i, light] of bare) chat[i] = light;
     return stats;
 }
